@@ -72,6 +72,7 @@ import com.routecopilot.map.GeocodingRepository
 import com.routecopilot.map.RouteMapView
 import com.routecopilot.navigation.WazeLauncher
 import com.routecopilot.scanner.PackageScanner
+import com.routecopilot.spx.SpxContactSync
 import com.routecopilot.spx.SpxBridge
 import com.routecopilot.spx.SpxSessionState
 import com.routecopilot.spx.SpxStatus
@@ -114,6 +115,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (SpxContactSync.progress.value.active) SpxContactSync.finish("Interrompido pelo motorista.")
         accessibilityEnabled.value = isAccessibilityServiceEnabled(this)
         SpxBridge.refreshPresence(this)
     }
@@ -521,6 +523,12 @@ private fun RouteScreen(
     }
 
     val context = LocalContext.current
+    val contacts by SpxContactSync.progress.collectAsState()
+    var showContactConsent by remember { mutableStateOf(false) }
+    val relevantContacts = if (contacts.routeKey == route.routeKey) contacts.contacts else emptyMap()
+    val pendingContactCodes = route.packages.filter { statuses[it.spxTn] != PackageStatus.DELIVERED }
+        .map { it.spxTn.trim().uppercase() }.toSet()
+    val contactCount = pendingContactCodes.count { it in relevantContacts }
 
     val pending = route.packages.count {
         (statuses[it.spxTn] ?: PackageStatus.PENDING) == PackageStatus.PENDING
@@ -576,6 +584,20 @@ private fun RouteScreen(
                     runState = runState,
                     pauseReason = pauseReason
                 )
+            }
+
+            item {
+                Column(Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(18.dp)).padding(14.dp)) {
+                    Text("CONTATOS DA ROTA • TESTE", color = Cyan, fontWeight = FontWeight.Bold)
+                    Text(contactCount.toString() + " de " + pendingContactCodes.size + " identificados nesta sessão", color = White)
+                    if (contacts.routeKey == route.routeKey) Text(contacts.message, color = Muted, fontSize = 12.sp)
+                    Spacer(Modifier.height(8.dp))
+                    ActionButton("SINCRONIZAR CONTATOS", Orange, enabled = pendingContactCodes.isNotEmpty(),
+                        onClick = { showContactConsent = true })
+                    if (contacts.routeKey.isNotEmpty()) TextButton(onClick = { SpxContactSync.clear() }) {
+                        Text("Encerrar sessão e apagar contatos")
+                    }
+                }
             }
 
             item {
@@ -672,6 +694,26 @@ private fun RouteScreen(
                 Spacer(Modifier.height(16.dp))
             }
         }
+    }
+
+    if (showContactConsent) {
+        AlertDialog(
+            onDismissRequest = { showContactConsent = false },
+            title = { Text("Sincronização experimental") },
+            text = { Text("Use somente se a SPX autorizar a integração em lote e o tratamento dos contatos desta rota. Os contatos ficam na memória; nenhuma mensagem será enviada. Abra Em Rota na AT selecionada. Voltar ao RouteCopilot interrompe o processo.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showContactConsent = false
+                    if (!isAccessibilityServiceEnabled(context)) {
+                        openAccessibilitySettings(context)
+                    } else {
+                        SpxContactSync.begin(route, pendingContactCodes)
+                        SpxBridge.openForOfficialAction(context)
+                    }
+                }) { Text("Tenho autorização") }
+            },
+            dismissButton = { TextButton(onClick = { showContactConsent = false }) { Text("Cancelar") } }
+        )
     }
 
     if (showPauseDialog) {
