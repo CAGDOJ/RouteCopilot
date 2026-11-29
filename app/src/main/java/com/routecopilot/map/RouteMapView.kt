@@ -31,7 +31,7 @@ fun RouteMapView(
     modifier: Modifier = Modifier
 ) {
     val mapped = stops.mapNotNull { stop ->
-        val point = coordinates[stop.id] ?: return@mapNotNull null
+        val point = stop.coordinate ?: coordinates[stop.id] ?: return@mapNotNull null
         stop to point
     }
 
@@ -41,7 +41,7 @@ fun RouteMapView(
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = "Preparando mapa...",
+                text = if (stops.isEmpty()) "Nenhuma parada pendente" else "Sem coordenadas. Sincronize novamente o romaneio SPX.",
                 color = MapMuted,
                 fontSize = 12.sp
             )
@@ -53,12 +53,9 @@ fun RouteMapView(
         mapped.forEach { (stop, point) ->
             val occurrence = stop.hasOccurrence
             put(JSONObject().apply {
-                put("id", stop.id)
                 put("n", stop.stopNumber)
                 put("lat", point.latitude)
                 put("lon", point.longitude)
-                put("address", stop.address)
-                put("bairro", stop.bairro)
                 put("occurrence", occurrence)
                 put("count", stop.activePackages.size)
             })
@@ -78,13 +75,16 @@ fun RouteMapView(
             }
         },
         update = { webView ->
-            webView.loadDataWithBaseURL(
-                "https://routecopilot.local/",
-                mapHtml(markersJson),
-                "text/html",
-                "UTF-8",
-                null
-            )
+            if (webView.tag != markersJson) {
+                webView.tag = markersJson
+                webView.loadDataWithBaseURL(
+                    "https://routecopilot.local/",
+                    mapHtml(markersJson),
+                    "text/html",
+                    "UTF-8",
+                    null
+                )
+            }
         }
     )
 }
@@ -105,9 +105,11 @@ html,body,#map{height:100%;width:100%;margin:0;background:#0b1526;overflow:hidde
 </head>
 <body>
 <div id="map"></div>
+<div id="notice" style="position:absolute;bottom:20px;left:8px;z-index:1000;background:white;color:#142237;padding:5px;border-radius:5px;font:11px system-ui">Sequência indicativa</div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 const items=$markersJson;
+if (typeof L === 'undefined') { document.getElementById('notice').textContent='Mapa de ruas indisponível. Confira a conexão.'; throw new Error('Leaflet indisponível'); }
 const map=L.map('map',{zoomControl:true,attributionControl:true});
 L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
 const points=[];
@@ -115,21 +117,11 @@ items.forEach(item=>{
   const cls=item.occurrence?'occurrence':'normal';
   const icon=L.divIcon({className:'',html:`<div class="stop-marker ${'$'}{cls}">${'$'}{item.n}</div>`,iconSize:[30,30],iconAnchor:[15,15]});
   L.marker([item.lat,item.lon],{icon}).addTo(map)
-    .bindPopup(`<b>Parada ${'$'}{item.n}</b><br>${'$'}{item.address}<br>${'$'}{item.bairro}<br>${'$'}{item.count} pedido(s)`);
+    .bindPopup(`<b>Parada ${'$'}{item.n}</b><br>${'$'}{item.count} pedido(s)`);
   points.push([item.lat,item.lon]);
 });
 if(points.length===1){map.setView(points[0],16);} else {map.fitBounds(points,{padding:[22,22]});}
-if(points.length>1){
-  const coords=points.map(p=>`${'$'}{p[1]},${'$'}{p[0]}`).join(';');
-  fetch(`https://router.project-osrm.org/route/v1/driving/${'$'}{coords}?overview=full&geometries=geojson`)
-    .then(r=>r.ok?r.json():Promise.reject())
-    .then(data=>{
-      const geometry=data?.routes?.[0]?.geometry;
-      if(geometry){L.geoJSON(geometry,{style:{color:'#38bdf8',weight:4,opacity:.85}}).addTo(map);}
-      else{L.polyline(points,{color:'#38bdf8',weight:4,opacity:.8}).addTo(map);}
-    })
-    .catch(()=>L.polyline(points,{color:'#38bdf8',weight:4,opacity:.8}).addTo(map));
-}
+if(points.length>1){L.polyline(points,{color:'#f97316',weight:4,opacity:.8,dashArray:'6 5'}).addTo(map);}
 </script>
 </body>
 </html>

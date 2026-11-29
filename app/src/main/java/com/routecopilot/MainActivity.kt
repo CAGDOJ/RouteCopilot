@@ -191,22 +191,13 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
         activeRoute?.let { RouteLogic.buildStops(it, statuses, coordinates) }.orEmpty()
     }
 
-    LaunchedEffect(activeRoute?.routeKey) {
-        coordinates = emptyMap()
+    LaunchedEffect(activeRoute?.routeKey, activeRoute?.packages, statuses) {
         geocodeProgress = null
-        val loaded = activeRoute ?: return@LaunchedEffect
-        val stopsWithoutCoordinates = RouteLogic.buildStops(loaded, statuses)
-        if (stopsWithoutCoordinates.isEmpty()) return@LaunchedEffect
-
-        geocodeProgress = 0 to stopsWithoutCoordinates.size
-        GeocodingRepository.resolveStops(
-            context = context,
-            stops = stopsWithoutCoordinates
-        ) { done, total, map ->
-            coordinates = map
-            geocodeProgress = done to total
-        }
-        geocodeProgress = null
+        coordinates = activeRoute?.let { loaded ->
+            RouteLogic.buildStops(loaded, statuses).mapNotNull { stop ->
+                stop.coordinate?.let { stop.id to it }
+            }.toMap()
+        }.orEmpty()
     }
 
     when (screen) {
@@ -619,6 +610,7 @@ private fun RouteScreen(
                         coordinates = coordinates,
                         modifier = Modifier.fillMaxWidth().height(210.dp).background(Surface2, RoundedCornerShape(14.dp))
                     )
+                    Text("Mapa: " + stops.count { it.coordinate != null } + "/" + stops.size + " paradas • " + stops.filter { it.coordinate != null }.sumOf { it.activePackages.size } + "/" + activePackages + " pedidos ativos", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(8.dp))
                     geocodeProgress?.let { (done, total) ->
                         Text("Preparando endereços: $done/$total", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(8.dp))
                     }
@@ -866,7 +858,7 @@ private fun FullMapScreen(
         RouteMapView(
             stops = stops,
             coordinates = coordinates,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxWidth().weight(1f)
         )
 
         geocodeProgress?.let { (done, total) ->

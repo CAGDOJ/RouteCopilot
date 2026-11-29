@@ -50,7 +50,7 @@ object RouteLogic {
                 zipcode = first.zipcode,
                 packages = packages,
                 statuses = statuses,
-                coordinate = coordinates[entry.key]
+                coordinate = packages.firstNotNullOfOrNull { it.importedCoordinate } ?: coordinates[entry.key]
             )
         }
     }

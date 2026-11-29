@@ -128,6 +128,8 @@ object RoutePersistence {
                     put("city", pkg.city)
                     put("zipcode", pkg.zipcode)
                     put("sourceRow", pkg.sourceRow)
+                    pkg.latitude?.let { put("latitude", it) }
+                    pkg.longitude?.let { put("longitude", it) }
                 })
             }
         })
@@ -149,7 +151,9 @@ object RoutePersistence {
                 bairro = p.optString("bairro", ""),
                 city = p.optString("city", ""),
                 zipcode = p.optString("zipcode", ""),
-                sourceRow = p.optInt("sourceRow", 0)
+                sourceRow = p.optInt("sourceRow", 0),
+                latitude = p.optDouble("latitude").takeIf { it.isFinite() && it in -90.0..90.0 },
+                longitude = p.optDouble("longitude").takeIf { it.isFinite() && it in -180.0..180.0 }
             )
         }
 

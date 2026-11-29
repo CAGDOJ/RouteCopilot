@@ -89,6 +89,8 @@ object XlsxRomaneioParser {
         val zipcodeCol = col("Zipcode/Postal code")
         val recipientCol = aliasCol(recipientAliases)
         val phoneCol = aliasCol(phoneAliases)
+        val latCol = aliasCol(listOf("latitude", "lat"))
+        val lonCol = aliasCol(listOf("longitude", "lon", "lng"))
 
         val byAt = linkedMapOf<String, LinkedHashMap<String, RomaneioPackage>>()
 
@@ -139,7 +141,9 @@ object XlsxRomaneioParser {
                     bairro = bairroCol?.let(row::get)?.trim().orEmpty(),
                     city = cityCol?.let(row::get)?.trim().orEmpty(),
                     zipcode = zipcodeCol?.let(row::get)?.trim().orEmpty(),
-                    sourceRow = sourceRow
+                    sourceRow = sourceRow,
+                    latitude = latCol?.let(row::get)?.trim()?.replace(',', '.')?.toDoubleOrNull()?.takeIf { it.isFinite() && it in -90.0..90.0 },
+                    longitude = lonCol?.let(row::get)?.trim()?.replace(',', '.')?.toDoubleOrNull()?.takeIf { it.isFinite() && it in -180.0..180.0 }
                 )
 
                 val dedup = byAt.getOrPut(atId) { linkedMapOf() }
