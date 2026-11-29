@@ -1,0 +1,2 @@
+# Sincronização unificada
+Um botão Início/Clientes abre a seleção múltipla de arquivos XLSX autorizados. Uma AT por sessão; aceita romaneio e complemento AT/BR/telefone/nome/status, preserva rota ativa na atualização complementar. Relatório de cobertura e tempo. Não abre SPX, não dispara mensagem. Importação direta dos contatos no SPX continua indisponível por falta de integração autorizada confirmada. Tempo de 10 s é meta, não teste. Não compilado nesta revisão.

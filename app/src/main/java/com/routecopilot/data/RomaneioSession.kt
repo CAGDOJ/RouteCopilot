@@ -172,6 +172,14 @@ object RomaneioSession {
         return ContactImportResult(grouped.size, linked, pending.size-linked, conflicts)
     }
 
+    fun finishUnifiedImport() {
+        _busy.value = false
+        _status.value = "Importação concluída"
+        _error.value = null
+        _lastSync.value = System.currentTimeMillis()
+        persist()
+    }
+
     fun fail(message: String) {
         _busy.value = false
         _status.value = "Falha na sincronização"

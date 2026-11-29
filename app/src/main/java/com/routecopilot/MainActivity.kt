@@ -185,53 +185,45 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
     var geocodeProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var scannedPackage by remember { mutableStateOf<RomaneioPackage?>(null) }
 
-    fun sync() {
-        val uri = RomaneioFolderStore.get(context)
-        if (uri == null) return
-        if (busy) return
-
-        scope.launch {
-            RomaneioSession.startLoading("Sincronizando...")
-            runCatching {
-                RomaneioRepository.syncLatestRoutes(context, uri)
-            }.onSuccess { result ->
-                RomaneioSession.applySync(result)
-                screen = if (result.routes.size > 1) AppScreen.ROUTE_PICKER else AppScreen.ROUTE
-            }.onFailure { throwable ->
-                RomaneioSession.fail(throwable.message ?: "Não foi possível sincronizar.")
-            }
-        }
-    }
-
-    val directImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null && !busy) scope.launch {
+    var showSyncConsent by remember { mutableStateOf(false) }
+    var syncReport by remember { mutableStateOf<String?>(null) }
+    val directImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty() && !busy) scope.launch {
             val start = android.os.SystemClock.elapsedRealtime()
-            RomaneioSession.startLoading("Importando pedidos...")
-            runCatching { RomaneioRepository.importDocument(context, uri) }
-                .onSuccess { result ->
-                    RomaneioSession.applySync(result)
-                    screen = if (result.routes.size > 1) AppScreen.ROUTE_PICKER else AppScreen.ROUTE
-                    Toast.makeText(context, "Importação: " + (android.os.SystemClock.elapsedRealtime()-start) + " ms", Toast.LENGTH_SHORT).show()
-                }
-                .onFailure { RomaneioSession.fail("Não foi possível importar o XLSX selecionado.") }
-        }
-    }
-
-    val folderLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { uri ->
-        if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
+            val previousKey = RomaneioSession.route.value?.routeKey
+            RomaneioSession.startLoading("Sincronizando rota, nomes e contatos...")
+            try {
+                val batch = RomaneioRepository.importUnified(context, uris)
+                val target = batch.route ?: RomaneioSession.route.value ?: error("Selecione também o romaneio da rota.")
+                if (RomaneioSession.route.value?.routeKey != previousKey) error("A rota foi alterada. Tente novamente.")
+                val relevant = batch.contacts.filter { row -> row.at == target.atId.uppercase() && target.packages.any { it.spxTn.equals(row.br,true) } }
+                if (batch.route == null && relevant.isEmpty()) error("Nenhum BR dos contatos pertence à rota ativa.")
+                if (batch.route != null) RomaneioSession.applySync(com.routecopilot.data.RouteSyncResult(listOf(batch.route),null))
+                val result = if(relevant.isNotEmpty()) RomaneioSession.mergeContacts(target.routeKey,relevant) else null
+                val current = RomaneioSession.route.value ?: error("Rota não carregada.")
+                val states = RomaneioSession.statuses.value
+                val active = current.packages.filter { states[it.spxTn] != PackageStatus.DELIVERED }
+                val linked = active.count { it.phone.isNotBlank() }
+                val named = active.count { it.recipientName.isNotBlank() }
+                val mapped = current.packages.count { it.importedCoordinate != null }
+                val elapsed = android.os.SystemClock.elapsedRealtime()-start
+                syncReport = "Pedidos: " + current.packages.size + "\nEntregues no controle local: " + (current.packages.size-active.size) +
+                    "\nCoordenadas: " + mapped + "/" + current.packages.size +
+                    "\nTelefones ativos: " + linked + "/" + active.size +
+                    "\nNomes ativos: " + named + "/" + active.size +
+                    "\nConflitos: " + (result?.conflicts ?: 0) +
+                    "\nArquivos ignorados: " + batch.ignored + "\nTempo: " + elapsed + " ms" +
+                    (if(linked<active.size) "\nFaltam contatos na fonte importada. Acesso direto ao SPX não configurado." else "") +
+                    "\nNenhuma mensagem enviada."
+                RomaneioSession.finishUnifiedImport()
+                screen = AppScreen.ROUTE
+            } catch(e: Exception) {
+                RomaneioSession.fail(e.message?.takeIf { it.startsWith("Selecione") || it.startsWith("Nenhum") || it.startsWith("A rota") } ?: "Não foi possível sincronizar os arquivos.")
+                syncReport = RomaneioSession.error.value
             }
-            RomaneioFolderStore.save(context, uri)
-            folderUri = uri
-            sync()
         }
     }
+    val requestSync: () -> Unit = { if (!busy) showSyncConsent = true }
 
     val activeRoute = route
     val activeStops = remember(activeRoute, statuses, coordinates) {
@@ -261,9 +253,7 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
             busy = busy,
             statusText = statusText,
             error = error,
-            onSync = {
-                directImport.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream"))
-            },
+            onSync = requestSync,
             onContinue = { screen = AppScreen.ROUTE },
             onClients = { screen = AppScreen.CLIENTS },
             confirmedCount = preferences.count { (br, pref) -> route?.packages?.any { it.spxTn == br && statuses[br] != PackageStatus.DELIVERED } == true && pref.confirmedAt != null && pref.type != DeliveryPreferenceType.NONE && pref.type != DeliveryPreferenceType.NOBODY_AVAILABLE },
@@ -323,7 +313,7 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
 
         AppScreen.CLIENTS -> ClientsScreen(route, statuses, preferences, contactState,
             onRoute = { screen = AppScreen.ROUTE },
-            onImport = { directImport.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream")) })
+            onImport = requestSync)
         AppScreen.PERFORMANCE -> PerformanceScreen(route, statuses, preferences)
         AppScreen.MAP -> FullMapScreen(
             route = route,
@@ -338,6 +328,21 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
         if (screen != AppScreen.MAP && screen != AppScreen.ROUTE_PICKER) {
             DashboardTabs(screen) { screen = it }
         }
+    }
+
+    if(showSyncConsent) AlertDialog(
+        onDismissRequest = { showSyncConsent = false },
+        title = { Text("Sincronizar rota") },
+        text = { Text("Selecione o romaneio e, se disponível, o arquivo autorizado de contatos da mesma AT. Confirme que tem autorização para usar os dados. A sincronização não abre o SPX nem envia avisos.") },
+        confirmButton = { TextButton(onClick = {
+            showSyncConsent = false
+            directImport.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream"))
+        }) { Text("Selecionar arquivos") } },
+        dismissButton = { TextButton(onClick = { showSyncConsent = false }) { Text("Cancelar") } })
+    syncReport?.let { report ->
+        AlertDialog(onDismissRequest = { syncReport = null }, title = { Text("Resultado da sincronização") },
+            text = { Text(report) },
+            confirmButton = { TextButton(onClick = { syncReport = null }) { Text("Concluir") } })
     }
 
     if (manualScan) {
@@ -437,7 +442,7 @@ private fun HomeScreen(
                     Text(confirmedCount.toString(), fontSize = 32.sp, fontWeight = FontWeight.ExtraBold, color = Blue)
                     Text("Já confirmaram disponibilidade • pedidos ativos", color = Muted, fontSize = 12.sp)
                 }
-                ActionButton(if (busy) "IMPORTANDO..." else "IMPORTAR ROTA", Blue, onSync, !busy)
+                ActionButton(if (busy) "SINCRONIZANDO..." else "SINCRONIZAR ROTA", Blue, onSync, !busy)
                 ActionButton(if (runState == RouteRunState.IN_PROGRESS) "CONTINUAR ROTA" else "INICIAR ROTA", Orange, {
                     if (runState == RouteRunState.IDLE) RomaneioSession.startDeliveries()
                     onContinue()
@@ -525,27 +530,6 @@ private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageSt
     var keyInput by remember { mutableStateOf("") }
     var allowedMessaging by remember(route?.routeKey) { mutableStateOf(false) }
     val packages = route?.packages.orEmpty()
-    var importingContacts by remember { mutableStateOf(false) }
-    var contactResult by remember(route?.routeKey) { mutableStateOf("") }
-    val contactLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val key = route?.routeKey
-        if(uri != null && key != null && !importingContacts) {
-            importingContacts = true
-            scope.launch {
-                try {
-                    val rows = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                            ?: error("Não foi possível abrir o arquivo.")
-                        com.routecopilot.data.XlsxRomaneioParser.parseContacts(bytes)
-                    }
-                    val result = RomaneioSession.mergeContacts(key,rows)
-                    contactResult = "BRs encontrados: " + result.matched + " • telefones ativos: " + result.linked + " • faltam: " + result.remaining + " • conflitos: " + result.conflicts
-                } catch (e: Exception) {
-                    contactResult = e.message?.takeIf { it.startsWith("O arquivo") || it.startsWith("Nenhum BR") || it.startsWith("A rota") } ?: "Falha ao importar contatos. Confira o formato XLSX."
-                } finally { importingContacts = false }
-            }
-        }
-    }
     val contacts = emptyMap<String, String>() // authorized import only
     val pending = packages.filter { statuses[it.spxTn] != PackageStatus.DELIVERED }
     val linked = pending.count { it.phone.isNotBlank() || contacts.containsKey(it.spxTn.uppercase()) }
@@ -577,12 +561,8 @@ private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageSt
                     scope.launch { ConfirmationPilot.prepare(route.routeKey, pending.map { it.spxTn }) }
                 }, portal.base.isNotBlank() && allowedMessaging && !portal.busy && pending.isNotEmpty())
                 Spacer(Modifier.height(8.dp))
-                ActionButton(if(importingContacts) "IMPORTANDO CONTATOS..." else "IMPORTAR CONTATOS", Orange, {
-                    contactLauncher.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","application/octet-stream"))
-                }, route != null && allowedMessaging && !importingContacts)
-                if (contactResult.isNotBlank()) Text(contactResult, color = Navy, fontSize = 12.sp)
-                Text("Arquivo autorizado com AT, BR e telefone; nome e status opcionais. Complementa a rota sem substituir os pedidos. O romaneio SPX comum não contém os telefones.", color = Muted,fontSize = 12.sp)
-                if (route == null) TextButton(onClick = onImport) { Text("Importar rota primeiro") }
+                ActionButton("SINCRONIZAR ROTA", Blue, onImport)
+                Text("Importa os dados disponíveis nas fontes autorizadas. O romaneio SPX comum não contém os telefones.", color = Muted,fontSize = 12.sp)
             }
         }
         item {
