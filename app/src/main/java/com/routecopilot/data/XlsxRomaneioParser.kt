@@ -167,6 +167,33 @@ object XlsxRomaneioParser {
         }
     }
 
+    data class ContactRow(val at: String, val br: String, val name: String, val phone: String, val status: PackageStatus?)
+    fun parseContacts(bytes: ByteArray): List<ContactRow> {
+        val entries = unzipRelevantEntries(bytes)
+        val rows = parseSheetRows(entries[findFirstWorksheetPath(entries)] ?: error("Planilha não encontrada"), parseSharedStrings(entries["xl/sharedStrings.xml"]))
+        val brAliases = listOf("spx tn", "br", "codigo br", "tracking number", "codigo de rastreio")
+        val atAliases = listOf("at id", "at", "rota")
+        val header = rows.indexOfFirst { row ->
+            val keys = row.values.map(::normalizeHeader)
+            keys.any { it in brAliases } && keys.any { it in atAliases } && keys.any { it in phoneAliases }
+        }
+        require(header >= 0) { "O arquivo de contatos precisa conter AT, BR e telefone." }
+        val cols = rows[header].entries.associate { normalizeHeader(it.value) to it.key }
+        fun col(names: List<String>) = names.firstNotNullOfOrNull { cols[it] }
+        val at = col(atAliases)!!
+        val br = col(brAliases)!!
+        val phone = col(phoneAliases)!!
+        val name = col(recipientAliases)
+        val status = col(listOf("status","delivery status","situacao","status da entrega"))
+        return rows.drop(header + 1).mapNotNull { row ->
+            val a = row[at].orEmpty().trim().uppercase(Locale.ROOT)
+            val b = row[br].orEmpty().trim().uppercase(Locale.ROOT)
+            if (!a.startsWith("AT") || !b.matches(Regex("BR[A-Z0-9]{8,}"))) null
+            else ContactRow(a,b,name?.let(row::get).orEmpty().trim().take(120),
+                normalizePhoneCell(row[phone].orEmpty()),parseDeliveryStatus(status?.let(row::get)))
+        }
+    }
+
     internal fun parseDeliveryStatus(value: String?): PackageStatus? = when (normalizeHeader(value.orEmpty())) {
         "entregue", "delivered", "entregue com sucesso", "entrega concluida", "pedido entregue" -> PackageStatus.DELIVERED
         "ocorrencia", "occurrence", "com ocorrencia", "ocorrencia registrada" -> PackageStatus.OCCURRENCE
@@ -175,6 +202,7 @@ object XlsxRomaneioParser {
     }
 
     private fun normalizePhoneCell(value: String): String {
+        if (!value.trim().matches(Regex("""\+?[0-9()\s-]+"""))) return ""
         val digits = value.filter(Char::isDigit)
 
         // Evita aceitar datas, IDs ou outros números curtos como telefone.

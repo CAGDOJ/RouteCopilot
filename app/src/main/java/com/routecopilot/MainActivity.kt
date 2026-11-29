@@ -525,6 +525,27 @@ private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageSt
     var keyInput by remember { mutableStateOf("") }
     var allowedMessaging by remember(route?.routeKey) { mutableStateOf(false) }
     val packages = route?.packages.orEmpty()
+    var importingContacts by remember { mutableStateOf(false) }
+    var contactResult by remember(route?.routeKey) { mutableStateOf("") }
+    val contactLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val key = route?.routeKey
+        if(uri != null && key != null && !importingContacts) {
+            importingContacts = true
+            scope.launch {
+                try {
+                    val rows = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                            ?: error("Não foi possível abrir o arquivo.")
+                        com.routecopilot.data.XlsxRomaneioParser.parseContacts(bytes)
+                    }
+                    val result = RomaneioSession.mergeContacts(key,rows)
+                    contactResult = "BRs encontrados: " + result.matched + " • telefones ativos: " + result.linked + " • faltam: " + result.remaining + " • conflitos: " + result.conflicts
+                } catch (e: Exception) {
+                    contactResult = e.message?.takeIf { it.startsWith("O arquivo") || it.startsWith("Nenhum BR") || it.startsWith("A rota") } ?: "Falha ao importar contatos. Confira o formato XLSX."
+                } finally { importingContacts = false }
+            }
+        }
+    }
     val contacts = emptyMap<String, String>() // authorized import only
     val pending = packages.filter { statuses[it.spxTn] != PackageStatus.DELIVERED }
     val linked = pending.count { it.phone.isNotBlank() || contacts.containsKey(it.spxTn.uppercase()) }
@@ -556,8 +577,12 @@ private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageSt
                     scope.launch { ConfirmationPilot.prepare(route.routeKey, pending.map { it.spxTn }) }
                 }, portal.base.isNotBlank() && allowedMessaging && !portal.busy && pending.isNotEmpty())
                 Spacer(Modifier.height(8.dp))
-                ActionButton("IMPORTAR ARQUIVO AUTORIZADO", Orange, onImport)
-                Text("Nomes, telefones e situação dependem dos campos fornecidos pela fonte autorizada.", color = Muted,fontSize = 12.sp)
+                ActionButton(if(importingContacts) "IMPORTANDO CONTATOS..." else "IMPORTAR CONTATOS", Orange, {
+                    contactLauncher.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet","application/octet-stream"))
+                }, route != null && allowedMessaging && !importingContacts)
+                if (contactResult.isNotBlank()) Text(contactResult, color = Navy, fontSize = 12.sp)
+                Text("Arquivo autorizado com AT, BR e telefone; nome e status opcionais. Complementa a rota sem substituir os pedidos. O romaneio SPX comum não contém os telefones.", color = Muted,fontSize = 12.sp)
+                if (route == null) TextButton(onClick = onImport) { Text("Importar rota primeiro") }
             }
         }
         item {

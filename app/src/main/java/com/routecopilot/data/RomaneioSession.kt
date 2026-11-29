@@ -104,6 +104,13 @@ object RomaneioSession {
 
         val mergedPackages = (newRoute.packages + retainedOccurrences)
             .distinctBy { it.spxTn }
+            .map { pkg ->
+                val previous = if(sameRoute) previousByBr[pkg.spxTn] else null
+                if(previous == null) pkg else pkg.copy(
+                    recipientName = pkg.recipientName.ifBlank { previous.recipientName },
+                    phone = pkg.phone.ifBlank { previous.phone }
+                )
+            }
 
         _route.value = newRoute.copy(packages = mergedPackages)
 
@@ -127,6 +134,42 @@ object RomaneioSession {
         _error.value = null
         addActivity("Rota ${newRoute.atId} carregada")
         persist()
+    }
+
+    data class ContactImportResult(val matched: Int, val linked: Int, val remaining: Int, val conflicts: Int)
+    fun mergeContacts(expectedKey: String, rows: List<XlsxRomaneioParser.ContactRow>): ContactImportResult {
+        val current = _route.value ?: error("Importe a rota primeiro.")
+        require(current.routeKey == expectedKey) { "A rota foi alterada durante a importação." }
+        val allowed = current.packages.map { it.spxTn.uppercase() }.toSet()
+        val grouped = rows.filter { it.at == current.atId.uppercase() && it.br in allowed }.groupBy { it.br }
+        require(grouped.isNotEmpty()) { "Nenhum BR deste arquivo pertence à AT selecionada." }
+        var conflicts = 0
+        val nextStatuses = _statuses.value.toMutableMap()
+        val merged = current.packages.map { pkg ->
+            val matches = grouped[pkg.spxTn.uppercase()].orEmpty()
+            val phones = matches.map { it.phone }.filter { it.isNotBlank() }.distinct()
+            val names = matches.map { it.name }.filter { it.isNotBlank() }.distinct()
+            val states = matches.mapNotNull { it.status }.distinct()
+            if (phones.size > 1 || names.size > 1 || states.size > 1 ||
+                (phones.size == 1 && pkg.phone.isNotBlank() && phones.single().filter(Char::isDigit) != pkg.phone.filter(Char::isDigit))) {
+                conflicts++
+                pkg
+            } else {
+                val state = states.singleOrNull()
+                if (state == PackageStatus.DELIVERED || (state == PackageStatus.OCCURRENCE && nextStatuses[pkg.spxTn] != PackageStatus.DELIVERED))
+                    nextStatuses[pkg.spxTn] = state
+                pkg.copy(recipientName = names.singleOrNull() ?: pkg.recipientName, phone = phones.singleOrNull() ?: pkg.phone)
+            }
+        }
+        val updated = current.copy(packages = merged)
+        _route.value = updated
+        _availableRoutes.value = _availableRoutes.value.map { if(it.routeKey == expectedKey) updated else it }
+        _statuses.value = nextStatuses
+        val pending = merged.filter { nextStatuses[it.spxTn] != PackageStatus.DELIVERED }
+        val linked = pending.count { it.phone.isNotBlank() }
+        persist()
+        addActivity("Importação de contatos: " + linked + "/" + pending.size + " pedidos ativos com telefone")
+        return ContactImportResult(grouped.size, linked, pending.size-linked, conflicts)
     }
 
     fun fail(message: String) {
