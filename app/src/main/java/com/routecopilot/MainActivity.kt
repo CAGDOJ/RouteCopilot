@@ -86,6 +86,9 @@ import com.routecopilot.map.RouteMapView
 import com.routecopilot.navigation.WazeLauncher
 import com.routecopilot.scanner.PackageScanner
 import com.routecopilot.spx.SpxContactSync
+import com.routecopilot.confirmation.ConfirmationPilot
+import kotlinx.coroutines.delay
+import android.net.Uri
 import com.routecopilot.spx.SpxBridge
 import com.routecopilot.spx.SpxSessionState
 import com.routecopilot.spx.SpxStatus
@@ -168,6 +171,15 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
     var manualValue by remember { mutableStateOf("") }
     var manualError by remember { mutableStateOf("") }
     val contactState by SpxContactSync.progress.collectAsState()
+    val portal by ConfirmationPilot.state.collectAsState()
+    LaunchedEffect(route?.routeKey, portal.base, portal.tokens) {
+        val key = route?.routeKey ?: return@LaunchedEffect
+        if (portal.routeKey != key || portal.tokens.isEmpty()) return@LaunchedEffect
+        while (true) {
+            ConfirmationPilot.poll(key)?.let { RomaneioSession.applyRemotePreferences(key, it) }
+            delay(5000)
+        }
+    }
     var folderUri by remember { mutableStateOf(RomaneioFolderStore.get(context)) }
     var coordinates by remember { mutableStateOf<Map<String, GeoPoint>>(emptyMap()) }
     var geocodeProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
@@ -505,6 +517,13 @@ private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageSt
     preferences: Map<String, ClientPreference>, contactState: SpxContactSync.Progress,
     onRoute: () -> Unit, onImport: () -> Unit) {
     var search by rememberSaveable { mutableStateOf("") }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val portal by ConfirmationPilot.state.collectAsState()
+    var configure by remember { mutableStateOf(false) }
+    var baseInput by remember { mutableStateOf("") }
+    var keyInput by remember { mutableStateOf("") }
+    var allowedMessaging by remember(route?.routeKey) { mutableStateOf(false) }
     val packages = route?.packages.orEmpty()
     val contacts = emptyMap<String, String>() // authorized import only
     val pending = packages.filter { statuses[it.spxTn] != PackageStatus.DELIVERED }
@@ -527,8 +546,15 @@ private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageSt
                 Text("Mensagem preparada", color = Navy,fontWeight = FontWeight.Bold)
                 Text("Olá! Sua encomenda está em rota de entrega. Confirme se haverá alguém para receber.", color = Muted,fontSize = 13.sp)
                 Spacer(Modifier.height(8.dp))
-                Text("Link de confirmação: serviço ainda não conectado.", color = Warning,fontSize = 12.sp)
-                Text("Respostas remotas serão exibidas após a integração do serviço.", color = Muted,fontSize = 12.sp)
+                Text(portal.message, color = Muted,fontSize = 12.sp)
+                TextButton(onClick = { baseInput = portal.base; keyInput = ""; configure = true }) { Text("Configurar servidor piloto") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.Checkbox(checked = allowedMessaging, onCheckedChange = { allowedMessaging = it })
+                    Text("Tenho autorização para utilizar os contatos e enviar avisos desta rota.", color = Muted,fontSize = 12.sp)
+                }
+                if (route != null) ActionButton("PREPARAR LINKS", Orange, {
+                    scope.launch { ConfirmationPilot.prepare(route.routeKey, pending.map { it.spxTn }) }
+                }, portal.base.isNotBlank() && allowedMessaging && !portal.busy && pending.isNotEmpty())
                 Spacer(Modifier.height(8.dp))
                 ActionButton("IMPORTAR ARQUIVO AUTORIZADO", Orange, onImport)
                 Text("Nomes, telefones e situação dependem dos campos fornecidos pela fonte autorizada.", color = Muted,fontSize = 12.sp)
@@ -546,10 +572,37 @@ private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageSt
                     Text(pkg.spxTn+" • "+pkg.bairro,color=Muted,fontSize=11.sp)
                     Text(if(pkg.phone.isNotBlank() || contacts.containsKey(pkg.spxTn.uppercase())) "Contato identificado" else "Contato não disponível",color=Muted,fontSize=11.sp)
                 }
-                Text(state.first,color=state.second,fontWeight=FontWeight.Bold,fontSize=11.sp)
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(state.first,color=state.second,fontWeight=FontWeight.Bold,fontSize=11.sp)
+                    val link = if (portal.routeKey == route?.routeKey) ConfirmationPilot.link(pkg.spxTn) else null
+                    if (link != null && statuses[pkg.spxTn] != PackageStatus.DELIVERED && allowedMessaging) {
+                        TextButton(onClick = {
+                            val message = "Olá! Sua encomenda está em rota de entrega. Confirme se haverá alguém para receber: " + link
+                            val digits = pkg.phone.filter(Char::isDigit)
+                            val phone = if (digits.length in 10..11) "55" + digits else digits
+                            val intent = if (phone.startsWith("55") && phone.length in 12..13)
+                                Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + phone + "?text=" + Uri.encode(message)))
+                            else Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT,message) }, "Compartilhar link")
+                            runCatching { context.startActivity(intent) }.onFailure { Toast.makeText(context,"Não foi possível abrir o compartilhamento.",Toast.LENGTH_SHORT).show() }
+                        }) { Text("Enviar aviso") }
+                    }
+                }
             }
         }
     }
+    if (configure) AlertDialog(onDismissRequest = { configure = false; keyInput = "" },
+        title = { Text("Servidor piloto") },
+        text = { Column {
+            Text("Use o servidor HTTPS implantado e a chave privada do piloto. Não compartilhe a chave.")
+            OutlinedTextField(baseInput,{baseInput=it},label={Text("URL HTTPS")},singleLine=true)
+            OutlinedTextField(keyInput,{keyInput=it},label={Text("Chave privada")},singleLine=true,
+                visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation())
+        } },
+        confirmButton = { TextButton(onClick = {
+            if (ConfirmationPilot.configure(baseInput,keyInput)) { configure=false; keyInput="" }
+            else Toast.makeText(context,"Informe URL HTTPS e chave de 32 caracteres ou mais.",Toast.LENGTH_LONG).show()
+        }) { Text("Salvar nesta sessão") } },
+        dismissButton = { TextButton(onClick = { configure=false; keyInput="" }) { Text("Cancelar") } })
 }
 
 @Composable
