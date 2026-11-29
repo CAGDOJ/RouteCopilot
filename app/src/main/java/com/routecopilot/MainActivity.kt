@@ -191,6 +191,20 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
         }
     }
 
+    val directImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && !busy) scope.launch {
+            val start = android.os.SystemClock.elapsedRealtime()
+            RomaneioSession.startLoading("Importando pedidos...")
+            runCatching { RomaneioRepository.importDocument(context, uri) }
+                .onSuccess { result ->
+                    RomaneioSession.applySync(result)
+                    screen = if (result.routes.size > 1) AppScreen.ROUTE_PICKER else AppScreen.ROUTE
+                    Toast.makeText(context, "Importação: " + (android.os.SystemClock.elapsedRealtime()-start) + " ms", Toast.LENGTH_SHORT).show()
+                }
+                .onFailure { RomaneioSession.fail("Não foi possível importar o XLSX selecionado.") }
+        }
+    }
+
     val folderLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
@@ -236,8 +250,7 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
             statusText = statusText,
             error = error,
             onSync = {
-                val saved = RomaneioFolderStore.get(context)
-                if (saved == null) folderLauncher.launch(null) else sync()
+                directImport.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream"))
             },
             onContinue = { screen = AppScreen.ROUTE },
             onClients = { screen = AppScreen.CLIENTS },
@@ -246,7 +259,7 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
                 if (!accessibilityEnabled) {
                     openAccessibilitySettings(context)
                 } else {
-                    SpxBridge.connect(context)
+                    SpxBridge.openForOfficialAction(context)
                 }
             }
         )
@@ -273,6 +286,7 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
             spxStatus = spxStatus,
             onHome = { screen = AppScreen.HOME },
             onExpandMap = { screen = AppScreen.MAP },
+            onClients = { screen = AppScreen.CLIENTS },
             onStart = RomaneioSession::startDeliveries,
             onPause = RomaneioSession::pause,
             onResume = RomaneioSession::resume,
@@ -297,7 +311,7 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
 
         AppScreen.CLIENTS -> ClientsScreen(route, statuses, preferences, contactState,
             onRoute = { screen = AppScreen.ROUTE },
-            onImport = { screen = AppScreen.HOME })
+            onImport = { directImport.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream")) })
         AppScreen.PERFORMANCE -> PerformanceScreen(route, statuses, preferences)
         AppScreen.MAP -> FullMapScreen(
             route = route,
@@ -492,7 +506,7 @@ private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageSt
     onRoute: () -> Unit, onImport: () -> Unit) {
     var search by rememberSaveable { mutableStateOf("") }
     val packages = route?.packages.orEmpty()
-    val contacts = if (contactState.routeKey == route?.routeKey) contactState.contacts else emptyMap()
+    val contacts = emptyMap<String, String>() // authorized import only
     val pending = packages.filter { statuses[it.spxTn] != PackageStatus.DELIVERED }
     val linked = pending.count { it.phone.isNotBlank() || contacts.containsKey(it.spxTn.uppercase()) }
     val confirmed = pending.count { clientStatus(preferences[it.spxTn]).second in listOf(Success,Blue) }
@@ -516,7 +530,8 @@ private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageSt
                 Text("Link de confirmação: serviço ainda não conectado.", color = Warning,fontSize = 12.sp)
                 Text("Respostas remotas serão exibidas após a integração do serviço.", color = Muted,fontSize = 12.sp)
                 Spacer(Modifier.height(8.dp))
-                ActionButton(if (route == null) "IMPORTAR ROTA" else "ABRIR SINCRONIZAÇÃO", Orange, if(route == null) onImport else onRoute)
+                ActionButton("IMPORTAR ARQUIVO AUTORIZADO", Orange, onImport)
+                Text("Nomes, telefones e situação dependem dos campos fornecidos pela fonte autorizada.", color = Muted,fontSize = 12.sp)
             }
         }
         item {
@@ -655,6 +670,7 @@ private fun RouteScreen(
     spxStatus: SpxStatus,
     onHome: () -> Unit,
     onExpandMap: () -> Unit,
+    onClients: () -> Unit,
     onStart: () -> Unit,
     onPause: (String) -> Unit,
     onResume: () -> Unit,
@@ -671,12 +687,7 @@ private fun RouteScreen(
     }
 
     val context = LocalContext.current
-    val contacts by SpxContactSync.progress.collectAsState()
-    var showContactConsent by remember { mutableStateOf(false) }
-    val relevantContacts = if (contacts.routeKey == route.routeKey) contacts.contacts else emptyMap()
-    val pendingContactCodes = route.packages.filter { statuses[it.spxTn] != PackageStatus.DELIVERED }
-        .map { it.spxTn.trim().uppercase() }.toSet()
-    val contactCount = pendingContactCodes.count { it in relevantContacts }
+    val contactCount = route.packages.count { statuses[it.spxTn] != PackageStatus.DELIVERED && it.phone.isNotBlank() }
 
     val pending = route.packages.count {
         (statuses[it.spxTn] ?: PackageStatus.PENDING) == PackageStatus.PENDING
@@ -688,7 +699,9 @@ private fun RouteScreen(
     val activePackages = route.packages.count {
         statuses[it.spxTn] != PackageStatus.DELIVERED
     }
-    val nextStop = RouteLogic.nextStop(route, statuses, coordinates)
+    val nextStop = stops.firstOrNull { stop -> stop.activePackages.any { pkg ->
+        statuses[pkg.spxTn] == PackageStatus.PENDING && preferences[pkg.spxTn]?.let { it.confirmedAt != null && it.type != DeliveryPreferenceType.NONE && it.type != DeliveryPreferenceType.NOBODY_AVAILABLE } == true
+    } } ?: RouteLogic.nextStop(route, statuses, coordinates)
 
     var showPauseDialog by remember { mutableStateOf(false) }
     var showActivity by remember { mutableStateOf(false) }
@@ -734,19 +747,6 @@ private fun RouteScreen(
                 )
             }
 
-            item {
-                Column(Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(18.dp)).padding(14.dp)) {
-                    Text("CONTATOS DA ROTA • TESTE", color = Cyan, fontWeight = FontWeight.Bold)
-                    Text(contactCount.toString() + " de " + pendingContactCodes.size + " identificados nesta sessão", color = White)
-                    if (contacts.routeKey == route.routeKey) Text(contacts.message, color = Muted, fontSize = 12.sp)
-                    Spacer(Modifier.height(8.dp))
-                    ActionButton("SINCRONIZAR CONTATOS", Orange, enabled = pendingContactCodes.isNotEmpty(),
-                        onClick = { showContactConsent = true })
-                    if (contacts.routeKey.isNotEmpty()) TextButton(onClick = { SpxContactSync.clear() }) {
-                        Text("Encerrar sessão e apagar contatos")
-                    }
-                }
-            }
 
             item {
                 Column(
@@ -817,6 +817,7 @@ private fun RouteScreen(
 
             item {
                 Text("PEDIDOS", color = White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                TextButton(onClick = onClients) { Text("Confirmações e contatos (" + contactCount + ")") }
             }
 
             items(
@@ -843,26 +844,6 @@ private fun RouteScreen(
                 Spacer(Modifier.height(16.dp))
             }
         }
-    }
-
-    if (showContactConsent) {
-        AlertDialog(
-            onDismissRequest = { showContactConsent = false },
-            title = { Text("Sincronização experimental") },
-            text = { Text("Use somente se a SPX autorizar a integração em lote e o tratamento dos contatos desta rota. Os contatos ficam na memória; nenhuma mensagem será enviada. Abra Em Rota na AT selecionada. Voltar ao RouteCopilot interrompe o processo.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    showContactConsent = false
-                    if (!isAccessibilityServiceEnabled(context)) {
-                        openAccessibilitySettings(context)
-                    } else {
-                        SpxContactSync.begin(route, pendingContactCodes)
-                        SpxBridge.openForOfficialAction(context)
-                    }
-                }) { Text("Tenho autorização") }
-            },
-            dismissButton = { TextButton(onClick = { showContactConsent = false }) { Text("Cancelar") } }
-        )
     }
 
     if (showPauseDialog) {
@@ -1060,7 +1041,7 @@ private fun startRouteScanner(
     onFound: (RomaneioPackage) -> Unit,
     onFallback: () -> Unit = {}
 ) {
-    val activity = context as? Activity ?: return
+    val activity = context as? Activity ?: run { onFallback(); return }
     if (route == null) return
 
     PackageScanner.start(

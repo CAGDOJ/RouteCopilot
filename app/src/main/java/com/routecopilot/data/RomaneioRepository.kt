@@ -11,6 +11,13 @@ import java.util.Locale
 
 object RomaneioRepository {
 
+    suspend fun importDocument(context: Context, uri: Uri): RouteSyncResult = withContext(Dispatchers.IO) {
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("Não foi possível ler o arquivo selecionado.")
+        val routes = XlsxRomaneioParser.parseRoutes(bytes, "Romaneio selecionado.xlsx", System.currentTimeMillis())
+        RouteSyncResult(routes, null)
+    }
+
     private data class CandidateFile(
         val uri: Uri,
         val name: String,

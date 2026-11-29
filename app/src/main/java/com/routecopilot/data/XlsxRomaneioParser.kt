@@ -89,6 +89,7 @@ object XlsxRomaneioParser {
         val zipcodeCol = col("Zipcode/Postal code")
         val recipientCol = aliasCol(recipientAliases)
         val phoneCol = aliasCol(phoneAliases)
+        val statusCol = aliasCol(listOf("status", "delivery status", "order status", "situacao", "status da entrega", "situacao da entrega"))
         val latCol = aliasCol(listOf("latitude", "lat"))
         val lonCol = aliasCol(listOf("longitude", "lon", "lng"))
 
@@ -142,6 +143,7 @@ object XlsxRomaneioParser {
                     city = cityCol?.let(row::get)?.trim().orEmpty(),
                     zipcode = zipcodeCol?.let(row::get)?.trim().orEmpty(),
                     sourceRow = sourceRow,
+                    importedStatus = parseDeliveryStatus(statusCol?.let(row::get)),
                     latitude = latCol?.let(row::get)?.trim()?.replace(',', '.')?.toDoubleOrNull()?.takeIf { it.isFinite() && it in -90.0..90.0 },
                     longitude = lonCol?.let(row::get)?.trim()?.replace(',', '.')?.toDoubleOrNull()?.takeIf { it.isFinite() && it in -180.0..180.0 }
                 )
@@ -163,6 +165,13 @@ object XlsxRomaneioParser {
                 packages = packageMap.values.toList()
             )
         }
+    }
+
+    internal fun parseDeliveryStatus(value: String?): PackageStatus? = when (normalizeHeader(value.orEmpty())) {
+        "entregue", "delivered", "entregue com sucesso", "entrega concluida", "pedido entregue" -> PackageStatus.DELIVERED
+        "ocorrencia", "occurrence", "com ocorrencia", "ocorrencia registrada" -> PackageStatus.OCCURRENCE
+        "pendente", "pending", "em rota", "para entregar", "out for delivery", "out_for_delivery" -> PackageStatus.PENDING
+        else -> null
     }
 
     private fun normalizePhoneCell(value: String): String {

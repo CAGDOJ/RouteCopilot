@@ -20,7 +20,7 @@ import com.routecopilot.data.RouteStop
 import org.json.JSONArray
 import org.json.JSONObject
 
-private val MapBackground = Color(0xFF0B1526)
+private val MapBackground = Color(0xFFF0F4F8)
 private val MapMuted = Color(0xFF94A3B8)
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -96,8 +96,8 @@ private fun mapHtml(markersJson: String): String = """
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=yes">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
 <style>
-html,body,#map{height:100%;width:100%;margin:0;background:#0b1526;overflow:hidden}
-.leaflet-container{font-family:system-ui,-apple-system,sans-serif;background:#0b1526}
+html,body,#map{height:100%;width:100%;margin:0;background:#e9eff5;overflow:hidden}
+.leaflet-container{font-family:system-ui,-apple-system,sans-serif;background:#e9eff5}
 .stop-marker{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:800;font-size:12px;border:3px solid #fff;box-shadow:0 2px 8px rgba(0,0,0,.35)}
 .normal{background:#2563eb}.occurrence{background:#f97316}
 .leaflet-popup-content-wrapper,.leaflet-popup-tip{background:#111c2e;color:#f8fafc}
@@ -105,13 +105,27 @@ html,body,#map{height:100%;width:100%;margin:0;background:#0b1526;overflow:hidde
 </head>
 <body>
 <div id="map"></div>
+<svg id="fallback" viewBox="0 0 360 260" preserveAspectRatio="xMidYMid meet" style="position:absolute;inset:0;width:100%;height:100%;background:#e9eff5" aria-label="Esquema das paradas, sem ruas"></svg>
 <div id="notice" style="position:absolute;bottom:20px;left:8px;z-index:1000;background:white;color:#142237;padding:5px;border-radius:5px;font:11px system-ui">Sequência indicativa</div>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 const items=$markersJson;
-if (typeof L === 'undefined') { document.getElementById('notice').textContent='Mapa de ruas indisponível. Confira a conexão.'; throw new Error('Leaflet indisponível'); }
+const sketch=document.getElementById('fallback'), ns='http://www.w3.org/2000/svg';
+const lat=items.map(p=>p.lat), lon=items.map(p=>p.lon);
+const loX=Math.min(...lon), hiX=Math.max(...lon), loY=Math.min(...lat), hiY=Math.max(...lat);
+const sx=hiX-loX, sy=hiY-loY, scale=Math.min(310/Math.max(sx,0.000001),210/Math.max(sy,0.000001));
+const pts=items.map(p=>[180+(p.lon-(hiX+loX)/2)*scale,130-(p.lat-(hiY+loY)/2)*scale]);
+function add(tag,attrs,label){const e=document.createElementNS(ns,tag);Object.keys(attrs).forEach(k=>e.setAttribute(k,attrs[k]));if(label)e.textContent=label;sketch.appendChild(e);}
+add('polyline',{points:pts.map(p=>p.join(',')).join(' '),fill:'none',stroke:'#2563eb','stroke-width':2,'stroke-dasharray':'4 3'});
+pts.forEach((p,i)=>{add('circle',{cx:p[0],cy:p[1],r:8,fill:items[i].occurrence?'#ed6508':'#1459db',stroke:'white','stroke-width':1});add('text',{x:p[0],y:p[1]+3,'text-anchor':'middle',fill:'white','font-size':8},String(items[i].n));});
+document.getElementById('notice').textContent='Esquema das paradas • sem ruas';
+</script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+if (typeof L === 'undefined') { document.getElementById('notice').textContent='Sem ruas • esquema das paradas'; throw new Error('Leaflet indisponível'); }
 const map=L.map('map',{zoomControl:true,attributionControl:true});
-L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
+const tiles=L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'});
+tiles.on('tileload',()=>{sketch.style.display='none';document.getElementById('notice').textContent='Sequência indicativa';});
+tiles.addTo(map);
 const points=[];
 items.forEach(item=>{
   const cls=item.occurrence?'occurrence':'normal';

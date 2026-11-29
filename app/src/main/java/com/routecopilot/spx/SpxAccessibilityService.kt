@@ -181,6 +181,8 @@ class SpxAccessibilityService :
     }
 
     private fun scanCurrentScreen() {
+        // No autonomous traversal on regular SPX use. Pilot capture disabled in the main flow.
+        if (!SpxContactSync.progress.value.active) return
 
         val root =
             rootInActiveWindow
