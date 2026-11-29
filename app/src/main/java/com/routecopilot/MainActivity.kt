@@ -758,6 +758,8 @@ private fun RouteScreen(
 
     var showPauseDialog by remember { mutableStateOf(false) }
     var showActivity by remember { mutableStateOf(false) }
+    var selectedStatusPackage by remember { mutableStateOf<RomaneioPackage?>(null) }
+    var showDelivered by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -870,11 +872,13 @@ private fun RouteScreen(
 
             item {
                 Text("PEDIDOS", color = White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text("Situação local • confira no SPX as entregas já baixadas.", color = Muted, fontSize = 11.sp)
                 TextButton(onClick = onClients) { Text("Confirmações e contatos (" + contactCount + ")") }
+                TextButton(onClick = { showDelivered = !showDelivered }) { Text(if(showDelivered) "Ocultar entregues" else "Ver também entregues") }
             }
 
             items(
-                items = route.packages.filter { statuses[it.spxTn] != PackageStatus.DELIVERED },
+                items = route.packages.filter { showDelivered || statuses[it.spxTn] != PackageStatus.DELIVERED },
                 key = { it.spxTn }
             ) { pkg ->
                 PackageCard(
@@ -882,7 +886,8 @@ private fun RouteScreen(
                     status = statuses[pkg.spxTn] ?: PackageStatus.PENDING,
                     preference = preferences[pkg.spxTn],
                     onNavigate = { WazeLauncher.navigate(context, pkg.navigationAddress) },
-                    onRetry = { onRetry(pkg.spxTn) }
+                    onRetry = { onRetry(pkg.spxTn) },
+                    onStatus = { selectedStatusPackage = pkg }
                 )
             }
 
@@ -897,6 +902,16 @@ private fun RouteScreen(
                 Spacer(Modifier.height(16.dp))
             }
         }
+    }
+
+    selectedStatusPackage?.let { pkg ->
+        AlertDialog(onDismissRequest = { selectedStatusPackage = null }, title = { Text("Atualizar controle local") },
+            text = { Column { Text(pkg.spxTn); Text("Registre somente a situação já conferida no SPX. Não altera a baixa oficial.") } },
+            confirmButton = { Column {
+                TextButton(onClick = { RomaneioSession.markDelivered(pkg.spxTn); selectedStatusPackage = null }) { Text("Já entregue") }
+                TextButton(onClick = { RomaneioSession.markOccurrence(pkg.spxTn); selectedStatusPackage = null }) { Text("Ocorrência") }
+                TextButton(onClick = { RomaneioSession.retryDelivery(pkg.spxTn); selectedStatusPackage = null }) { Text("Pendente") }
+            } }, dismissButton = { TextButton(onClick = { selectedStatusPackage = null }) { Text("Cancelar") } })
     }
 
     if (showPauseDialog) {
@@ -987,7 +1002,8 @@ private fun PackageCard(
     status: PackageStatus,
     preference: ClientPreference?,
     onNavigate: () -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onStatus: () -> Unit
 ) {
     val accent = when (status) {
         PackageStatus.PENDING -> Cyan
@@ -1015,7 +1031,8 @@ private fun PackageCard(
 
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SmallButton(Modifier.weight(1f), "NAVEGAR", Blue, onNavigate)
+            if (status != PackageStatus.DELIVERED) SmallButton(Modifier.weight(1f), "NAVEGAR", Blue, onNavigate)
+            SmallButton(Modifier.weight(1f), "SITUAÇÃO", Surface2, onStatus)
             if (status == PackageStatus.OCCURRENCE || status == PackageStatus.POSSIBLE_OCCURRENCE) {
                 SmallButton(Modifier.weight(1f), "TENTAR ENTREGA", Surface2, onRetry)
             }
@@ -1049,7 +1066,8 @@ private fun FullMapScreen(
         RouteMapView(
             stops = stops,
             coordinates = coordinates,
-            modifier = Modifier.fillMaxWidth().weight(1f)
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            interactive = true
         )
 
         geocodeProgress?.let { (done, total) ->
