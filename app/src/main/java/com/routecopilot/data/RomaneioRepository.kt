@@ -11,6 +11,39 @@ import java.util.Locale
 
 object RomaneioRepository {
 
+    suspend fun importDocument(context: Context, uri: Uri): RouteSyncResult = withContext(Dispatchers.IO) {
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("Não foi possível ler o arquivo selecionado.")
+        val routes = XlsxRomaneioParser.parseRoutes(bytes, "Romaneio selecionado.xlsx", System.currentTimeMillis())
+        RouteSyncResult(routes, null)
+    }
+
+    data class UnifiedImport(
+        val route: RomaneioRoute?,
+        val contacts: List<XlsxRomaneioParser.ContactRow>,
+        val ignored: Int
+    )
+
+    suspend fun importUnified(context: Context, uris: List<Uri>): UnifiedImport = withContext(Dispatchers.IO) {
+        require(uris.isNotEmpty() && uris.size <= 20) { "Selecione até 20 arquivos." }
+        val routes = mutableListOf<RomaneioRoute>()
+        val contacts = mutableListOf<XlsxRomaneioParser.ContactRow>()
+        var ignored = 0
+        for (uri in uris.distinct()) {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            if (bytes == null) { ignored++; continue }
+            val parsed = runCatching { XlsxRomaneioParser.parseRoutes(bytes, "Arquivo selecionado.xlsx", System.currentTimeMillis()) }.getOrDefault(emptyList())
+            if (parsed.isNotEmpty()) routes.addAll(parsed)
+            else {
+                val rows = runCatching { XlsxRomaneioParser.parseContacts(bytes) }.getOrDefault(emptyList())
+                if (rows.isEmpty()) ignored++ else contacts.addAll(rows)
+            }
+        }
+        require(routes.size <= 1) { "Selecione somente um romaneio de uma AT por sincronização." }
+        require(routes.isNotEmpty() || contacts.isNotEmpty()) { "Nenhum arquivo válido encontrado." }
+        UnifiedImport(routes.singleOrNull(), contacts, ignored)
+    }
+
     private data class CandidateFile(
         val uri: Uri,
         val name: String,

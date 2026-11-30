@@ -94,6 +94,14 @@ class SpxAccessibilityService :
     private var lastReturnedStatus:
         DeliveryStatus? = null
 
+    private var contactStart = -1L
+    private var contactAtVerified = false
+    private val contactTried = mutableSetOf<String>()
+    private var contactExpected: String? = null
+    private var contactWait = 0L
+    private var contactLastPage = ""
+    private var contactRepeats = 0
+
     private val scanRunnable =
         Runnable {
 
@@ -173,6 +181,8 @@ class SpxAccessibilityService :
     }
 
     private fun scanCurrentScreen() {
+        // No autonomous traversal on regular SPX use. Pilot capture disabled in the main flow.
+        if (!SpxContactSync.progress.value.active) return
 
         val root =
             rootInActiveWindow
@@ -184,6 +194,11 @@ class SpxAccessibilityService :
 
                     return
                 }
+
+        if (root.packageName?.toString() != SPX_PACKAGE) {
+            if (SpxContactSync.progress.value.active) SpxContactSync.finish("SPX saiu da tela.")
+            return
+        }
 
         val textos =
             mutableListOf<String>()
@@ -205,6 +220,12 @@ class SpxAccessibilityService :
 
             return
         }
+
+        if (SpxContactSync.progress.value.active) {
+            scanContacts(root, textos)
+            return
+        }
+        if (SpxContactSync.progress.value.routeKey.isNotEmpty()) return
 
         val snapshot =
             SpxParser.parse(
@@ -632,6 +653,113 @@ class SpxAccessibilityService :
         scheduleScan(
             800L
         )
+    }
+
+    private fun scanContacts(root: AccessibilityNodeInfo, texts: List<String>) {
+        val now = SystemClock.elapsedRealtime()
+        val p = SpxContactSync.progress.value
+        if (contactStart != SpxContactSync.started) {
+            contactStart = SpxContactSync.started
+            contactAtVerified = false
+            contactTried.clear()
+            contactExpected = null
+            contactWait = now
+            contactLastPage = ""
+            contactRepeats = 0
+        }
+        if (now - contactStart > 8 * 60_000L ||
+            com.routecopilot.data.RomaneioSession.route.value?.routeKey != p.routeKey) {
+            SpxContactSync.finish("Limite de tempo ou rota alterada.")
+            return
+        }
+        if (now < contactWait) {
+            scheduleScan(600L)
+            return
+        }
+        if (texts.any { it.equals("Informações do pedido", true) }) {
+            val expected = contactExpected
+            if (!contactAtVerified || expected == null) {
+                SpxContactSync.finish("Abra a lista Em Rota e reinicie.")
+                return
+            }
+            val parsed = SpxVisibleContactParser.read(texts)
+            if (parsed != null && parsed.first != expected) {
+                SpxContactSync.finish("Pedido divergente. Nenhum contato associado.")
+                return
+            }
+            if (parsed != null) SpxContactSync.save(parsed.first, parsed.second)
+            contactTried.add(expected)
+            contactExpected = null
+            if (!performGlobalAction(GLOBAL_ACTION_BACK)) {
+                SpxContactSync.finish("Não foi possível voltar à lista.")
+                return
+            }
+            contactWait = now + 1500L
+            scheduleScan(1500L)
+            return
+        }
+        val snapshot = SpxParser.parse(texts)
+        val isList = texts.any { it.contains("Em Rota", true) } &&
+            texts.any { it.contains("Mostrar no mapa", true) }
+        if (!isList) {
+            if (now - contactStart < 20_000L && !contactAtVerified) scheduleScan(900L)
+            else SpxContactSync.finish("Tela não reconhecida. Volte à lista Em Rota.")
+            return
+        }
+        if (snapshot.at != null && snapshot.at != SpxContactSync.routeAt) {
+            SpxContactSync.finish("AT diferente da rota selecionada.")
+            return
+        }
+        if (snapshot.at == SpxContactSync.routeAt) contactAtVerified = true
+        if (!contactAtVerified) {
+            if (now - contactStart < 20_000L) scheduleScan(900L)
+            else SpxContactSync.finish("Não foi possível confirmar a AT.")
+            return
+        }
+        if (contactExpected != null) {
+            contactTried.add(contactExpected!!)
+            contactExpected = null
+        }
+        if (SpxContactSync.progress.value.contacts.size >= p.total ||
+            contactTried.containsAll(SpxContactSync.allowed)) {
+            SpxContactSync.finish("Concluído. Confira os contatos ausentes.")
+            returnToCopilot("CONTACT_SYNC")
+            return
+        }
+        val visible = snapshot.trackingCodes.filter { it in SpxContactSync.allowed }
+        for (code in visible) {
+            if (code in contactTried) continue
+            val node = findNodeByText(root, code, true) ?: continue
+            var card = node.parent
+            repeat(5) {
+                val candidate = card ?: return@repeat
+                val cardTexts = mutableListOf<String>()
+                collectTexts(candidate, cardTexts)
+                if (candidate.isClickable &&
+                    SpxParser.parse(cardTexts).trackingCodes == setOf(code) &&
+                    cardTexts.any { it.contains("Destinatário", true) } &&
+                    cardTexts.none { it.equals("Entregue", true) || it.equals("Ocorrência", true) }) {
+                    if (candidate.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        contactExpected = code
+                        contactWait = now + 1800L
+                        scheduleScan(1800L)
+                        return
+                    }
+                }
+                card = candidate.parent
+            }
+            contactTried.add(code)
+        }
+        val fingerprint = visible.sorted().joinToString("|")
+        contactRepeats = if (fingerprint == contactLastPage) contactRepeats + 1 else 0
+        contactLastPage = fingerprint
+        if (contactRepeats >= 4 || !scrollByNode(root)) {
+            SpxContactSync.finish("Lista finalizada ou sem acesso à rolagem. Confira os contatos ausentes.")
+            returnToCopilot("CONTACT_SYNC")
+            return
+        }
+        contactWait = now + 1200L
+        scheduleScan(1200L)
     }
 
     private fun shouldFinishWithoutKnownTotal(
@@ -1347,6 +1475,7 @@ class SpxAccessibilityService :
     }
 
     override fun onDestroy() {
+        if (SpxContactSync.progress.value.active) SpxContactSync.finish("Serviço encerrado.")
 
         handler.removeCallbacks(
             scanRunnable

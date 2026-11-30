@@ -33,6 +33,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Icon
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -72,6 +85,10 @@ import com.routecopilot.map.GeocodingRepository
 import com.routecopilot.map.RouteMapView
 import com.routecopilot.navigation.WazeLauncher
 import com.routecopilot.scanner.PackageScanner
+import com.routecopilot.spx.SpxContactSync
+import com.routecopilot.confirmation.ConfirmationPilot
+import kotlinx.coroutines.delay
+import android.net.Uri
 import com.routecopilot.spx.SpxBridge
 import com.routecopilot.spx.SpxSessionState
 import com.routecopilot.spx.SpxStatus
@@ -81,17 +98,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val Background = Color(0xFF08111F)
-private val Surface = Color(0xFF111C2E)
-private val Surface2 = Color(0xFF162338)
-private val Blue = Color(0xFF2563EB)
-private val Cyan = Color(0xFF38BDF8)
-private val Orange = Color(0xFFF97316)
-private val White = Color(0xFFF8FAFC)
-private val Muted = Color(0xFF94A3B8)
-private val Success = Color(0xFF22C55E)
-private val Warning = Color(0xFFF59E0B)
-private val Danger = Color(0xFFEF4444)
+private val Background = Color(0xFFF4F6FA)
+private val Surface = Color(0xFFFFFFFF)
+private val Surface2 = Color(0xFFE9EEF6)
+private val Blue = Color(0xFF1459DB)
+private val Cyan = Color(0xFF1459DB)
+private val Orange = Color(0xFFED6508)
+private val White = Color(0xFF17243D) // historical name; foreground on light cards
+private val Muted = Color(0xFF59677C)
+private val Success = Color(0xFF147A42)
+private val Warning = Color(0xFF9C530B)
+private val Danger = Color(0xFFB42318)
+private val Navy = Color(0xFF17243D)
+private val OnAccent = Color(0xFFFFFFFF)
 
 class MainActivity : ComponentActivity() {
 
@@ -114,6 +133,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (SpxContactSync.progress.value.active) SpxContactSync.finish("Interrompido pelo motorista.")
         accessibilityEnabled.value = isAccessibilityServiceEnabled(this)
         SpxBridge.refreshPresence(this)
     }
@@ -123,6 +143,8 @@ private enum class AppScreen {
     HOME,
     ROUTE_PICKER,
     ROUTE,
+    CLIENTS,
+    PERFORMANCE,
     MAP
 }
 
@@ -144,69 +166,81 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
     val activities by RomaneioSession.activities.collectAsState()
     val spxStatus by SpxSessionState.status.collectAsState()
 
-    var screen by remember { mutableStateOf(if (route != null) AppScreen.ROUTE else AppScreen.HOME) }
+    var screen by rememberSaveable { mutableStateOf(AppScreen.HOME) }
+    var manualScan by remember { mutableStateOf(false) }
+    var manualValue by remember { mutableStateOf("") }
+    var manualError by remember { mutableStateOf("") }
+    val contactState by SpxContactSync.progress.collectAsState()
+    val portal by ConfirmationPilot.state.collectAsState()
+    LaunchedEffect(route?.routeKey, portal.base, portal.tokens) {
+        val key = route?.routeKey ?: return@LaunchedEffect
+        if (portal.routeKey != key || portal.tokens.isEmpty()) return@LaunchedEffect
+        while (true) {
+            ConfirmationPilot.poll(key)?.let { RomaneioSession.applyRemotePreferences(key, it) }
+            delay(5000)
+        }
+    }
     var folderUri by remember { mutableStateOf(RomaneioFolderStore.get(context)) }
     var coordinates by remember { mutableStateOf<Map<String, GeoPoint>>(emptyMap()) }
     var geocodeProgress by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var scannedPackage by remember { mutableStateOf<RomaneioPackage?>(null) }
 
-    fun sync() {
-        val uri = RomaneioFolderStore.get(context)
-        if (uri == null) return
-        if (busy) return
-
-        scope.launch {
-            RomaneioSession.startLoading("Sincronizando...")
-            runCatching {
-                RomaneioRepository.syncLatestRoutes(context, uri)
-            }.onSuccess { result ->
-                RomaneioSession.applySync(result)
-                screen = if (result.routes.size > 1) AppScreen.ROUTE_PICKER else AppScreen.ROUTE
-            }.onFailure { throwable ->
-                RomaneioSession.fail(throwable.message ?: "Não foi possível sincronizar.")
+    var showSyncConsent by remember { mutableStateOf(false) }
+    var syncReport by remember { mutableStateOf<String?>(null) }
+    val directImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty() && !busy) scope.launch {
+            val start = android.os.SystemClock.elapsedRealtime()
+            val previousKey = RomaneioSession.route.value?.routeKey
+            RomaneioSession.startLoading("Sincronizando rota, nomes e contatos...")
+            try {
+                val batch = RomaneioRepository.importUnified(context, uris)
+                val target = batch.route ?: RomaneioSession.route.value ?: error("Selecione também o romaneio da rota.")
+                if (RomaneioSession.route.value?.routeKey != previousKey) error("A rota foi alterada. Tente novamente.")
+                val relevant = batch.contacts.filter { row -> row.at == target.atId.uppercase() && target.packages.any { it.spxTn.equals(row.br,true) } }
+                if (batch.route == null && relevant.isEmpty()) error("Nenhum BR dos contatos pertence à rota ativa.")
+                if (batch.route != null) RomaneioSession.applySync(com.routecopilot.data.RouteSyncResult(listOf(batch.route),null))
+                val result = if(relevant.isNotEmpty()) RomaneioSession.mergeContacts(target.routeKey,relevant) else null
+                val current = RomaneioSession.route.value ?: error("Rota não carregada.")
+                val states = RomaneioSession.statuses.value
+                val active = current.packages.filter { states[it.spxTn] != PackageStatus.DELIVERED }
+                val linked = active.count { it.phone.isNotBlank() }
+                val named = active.count { it.recipientName.isNotBlank() }
+                val mapped = current.packages.count { it.importedCoordinate != null }
+                val elapsed = android.os.SystemClock.elapsedRealtime()-start
+                syncReport = "Pedidos: " + current.packages.size + "\nEntregues no controle local: " + (current.packages.size-active.size) +
+                    "\nCoordenadas: " + mapped + "/" + current.packages.size +
+                    "\nTelefones ativos: " + linked + "/" + active.size +
+                    "\nNomes ativos: " + named + "/" + active.size +
+                    "\nConflitos: " + (result?.conflicts ?: 0) +
+                    "\nArquivos ignorados: " + batch.ignored + "\nTempo: " + elapsed + " ms" +
+                    (if(linked<active.size) "\nFaltam contatos na fonte importada. Acesso direto ao SPX não configurado." else "") +
+                    "\nNenhuma mensagem enviada."
+                RomaneioSession.finishUnifiedImport()
+                screen = AppScreen.ROUTE
+            } catch(e: Exception) {
+                RomaneioSession.fail(e.message?.takeIf { it.startsWith("Selecione") || it.startsWith("Nenhum") || it.startsWith("A rota") } ?: "Não foi possível sincronizar os arquivos.")
+                syncReport = RomaneioSession.error.value
             }
         }
     }
-
-    val folderLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { uri ->
-        if (uri != null) {
-            runCatching {
-                context.contentResolver.takePersistableUriPermission(
-                    uri,
-                    Intent.FLAG_GRANT_READ_URI_PERMISSION
-                )
-            }
-            RomaneioFolderStore.save(context, uri)
-            folderUri = uri
-            sync()
-        }
-    }
+    val requestSync: () -> Unit = { if (!busy) showSyncConsent = true }
 
     val activeRoute = route
     val activeStops = remember(activeRoute, statuses, coordinates) {
         activeRoute?.let { RouteLogic.buildStops(it, statuses, coordinates) }.orEmpty()
     }
 
-    LaunchedEffect(activeRoute?.routeKey) {
-        coordinates = emptyMap()
+    LaunchedEffect(activeRoute?.routeKey, activeRoute?.packages, statuses) {
         geocodeProgress = null
-        val loaded = activeRoute ?: return@LaunchedEffect
-        val stopsWithoutCoordinates = RouteLogic.buildStops(loaded, statuses)
-        if (stopsWithoutCoordinates.isEmpty()) return@LaunchedEffect
-
-        geocodeProgress = 0 to stopsWithoutCoordinates.size
-        GeocodingRepository.resolveStops(
-            context = context,
-            stops = stopsWithoutCoordinates
-        ) { done, total, map ->
-            coordinates = map
-            geocodeProgress = done to total
-        }
-        geocodeProgress = null
+        coordinates = activeRoute?.let { loaded ->
+            RouteLogic.buildStops(loaded, statuses).mapNotNull { stop ->
+                stop.coordinate?.let { stop.id to it }
+            }.toMap()
+        }.orEmpty()
     }
 
+    Column(Modifier.fillMaxSize().background(Background).windowInsetsPadding(WindowInsets.safeDrawing)) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
     when (screen) {
         AppScreen.HOME -> HomeScreen(
             spxStatus = spxStatus,
@@ -219,16 +253,15 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
             busy = busy,
             statusText = statusText,
             error = error,
-            onSync = {
-                val saved = RomaneioFolderStore.get(context)
-                if (saved == null) folderLauncher.launch(null) else sync()
-            },
+            onSync = requestSync,
             onContinue = { screen = AppScreen.ROUTE },
+            onClients = { screen = AppScreen.CLIENTS },
+            confirmedCount = preferences.count { (br, pref) -> route?.packages?.any { it.spxTn == br && statuses[br] != PackageStatus.DELIVERED } == true && pref.confirmedAt != null && pref.type != DeliveryPreferenceType.NONE && pref.type != DeliveryPreferenceType.NOBODY_AVAILABLE },
             onSpx = {
                 if (!accessibilityEnabled) {
                     openAccessibilitySettings(context)
                 } else {
-                    SpxBridge.connect(context)
+                    SpxBridge.openForOfficialAction(context)
                 }
             }
         )
@@ -255,6 +288,7 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
             spxStatus = spxStatus,
             onHome = { screen = AppScreen.HOME },
             onExpandMap = { screen = AppScreen.MAP },
+            onClients = { screen = AppScreen.CLIENTS },
             onStart = RomaneioSession::startDeliveries,
             onPause = RomaneioSession::pause,
             onResume = RomaneioSession::resume,
@@ -262,7 +296,8 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
                 startRouteScanner(
                     context = context,
                     route = route,
-                    onFound = { scannedPackage = it }
+                    onFound = { scannedPackage = it },
+                    onFallback = { manualScan = true; manualValue = ""; manualError = "" }
                 )
             },
             onNavigate = { stop ->
@@ -276,12 +311,59 @@ private fun RouteCopilotApp(accessibilityEnabled: Boolean) {
             }
         )
 
+        AppScreen.CLIENTS -> ClientsScreen(route, statuses, preferences, contactState,
+            onRoute = { screen = AppScreen.ROUTE },
+            onImport = requestSync)
+        AppScreen.PERFORMANCE -> PerformanceScreen(route, statuses, preferences)
         AppScreen.MAP -> FullMapScreen(
             route = route,
             stops = activeStops,
             coordinates = coordinates,
             geocodeProgress = geocodeProgress,
             onClose = { screen = AppScreen.ROUTE }
+        )
+    }
+
+        }
+        if (screen != AppScreen.MAP && screen != AppScreen.ROUTE_PICKER) {
+            DashboardTabs(screen) { screen = it }
+        }
+    }
+
+    if(showSyncConsent) AlertDialog(
+        onDismissRequest = { showSyncConsent = false },
+        title = { Text("Sincronizar rota") },
+        text = { Text("Selecione o romaneio e, se disponível, o arquivo autorizado de contatos da mesma AT. Confirme que tem autorização para usar os dados. A sincronização não abre o SPX nem envia avisos.") },
+        confirmButton = { TextButton(onClick = {
+            showSyncConsent = false
+            directImport.launch(arrayOf("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "application/octet-stream"))
+        }) { Text("Selecionar arquivos") } },
+        dismissButton = { TextButton(onClick = { showSyncConsent = false }) { Text("Cancelar") } })
+    syncReport?.let { report ->
+        AlertDialog(onDismissRequest = { syncReport = null }, title = { Text("Resultado da sincronização") },
+            text = { Text(report) },
+            confirmButton = { TextButton(onClick = { syncReport = null }) { Text("Concluir") } })
+    }
+
+    if (manualScan) {
+        AlertDialog(
+            onDismissRequest = { manualScan = false },
+            title = { Text("Localizar pedido pelo BR") },
+            text = {
+                Column {
+                    Text("Se a câmera falhar, digite o código da etiqueta.")
+                    OutlinedTextField(value = manualValue, onValueChange = { manualValue = it; manualError = "" },
+                        label = { Text("Código BR") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    if (manualError.isNotBlank()) Text(manualError, color = Danger)
+                }
+            },
+            confirmButton = { TextButton(onClick = {
+                val code = manualValue.trim().replace(" ", "")
+                val pkg = route?.packages?.firstOrNull { it.spxTn.equals(code, true) }
+                if (pkg == null) manualError = "Pedido não localizado nesta rota."
+                else { manualScan = false; scannedPackage = pkg }
+            }) { Text("LOCALIZAR") } },
+            dismissButton = { TextButton(onClick = { manualScan = false }) { Text("Cancelar") } }
         )
     }
 
@@ -320,106 +402,247 @@ private fun HomeScreen(
     error: String?,
     onSync: () -> Unit,
     onContinue: () -> Unit,
+    onClients: () -> Unit,
+    confirmedCount: Int,
     onSpx: () -> Unit
 ) {
-    val pending = route?.packages?.count {
-        val status = statuses[it.spxTn] ?: PackageStatus.PENDING
-        status == PackageStatus.PENDING
-    } ?: 0
-    val occurrences = route?.packages?.count {
-        val status = statuses[it.spxTn] ?: PackageStatus.PENDING
-        status == PackageStatus.OCCURRENCE || status == PackageStatus.POSSIBLE_OCCURRENCE
-    } ?: 0
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Background)
-            .windowInsetsPadding(WindowInsets.safeDrawing)
-            .padding(horizontal = 24.dp, vertical = 22.dp)
+    val total = route?.packages?.size ?: 0
+    val delivered = route?.packages?.count { statuses[it.spxTn] == PackageStatus.DELIVERED } ?: 0
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 18.dp)
     ) {
-        Spacer(Modifier.height(20.dp))
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            AppLogo(58.dp)
-            Spacer(Modifier.size(14.dp))
-            Column {
-                Text("ROUTE COPILOT", color = White, fontSize = 27.sp, fontWeight = FontWeight.ExtraBold)
-                Text("Gestão inteligente de rota", color = Muted, fontSize = 13.sp)
+        item {
+            Column(Modifier.fillMaxWidth().background(Navy).padding(22.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RcGlyph("route", OnAccent, Modifier.size(34.dp))
+                    Spacer(Modifier.size(9.dp))
+                    Text("Route", color = OnAccent, fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
+                    Text("Copilot", color = Color(0xFFFF841F), fontSize = 26.sp, fontWeight = FontWeight.ExtraBold)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Entregas mais rápidas com confirmação do cliente", color = OnAccent, fontSize = 15.sp)
             }
         }
+        item {
+            Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(18.dp)).padding(16.dp)) {
+                    Text("Rota de hoje", color = Navy, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                    Text(total.toString() + " pedidos", color = Navy, fontWeight = FontWeight.ExtraBold, fontSize = 30.sp)
+                    if (route != null) Text(route.atId, color = Muted, fontSize = 11.sp)
+                    Spacer(Modifier.height(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MetricBox(Modifier.weight(1f), (total - delivered).toString(), "Pendentes", Orange)
+                        MetricBox(Modifier.weight(1f), delivered.toString(), "Entregues", Success)
+                    }
+                }
+                Column(Modifier.fillMaxWidth().background(Surface, RoundedCornerShape(18.dp)).clickable(onClick = onClients).padding(16.dp)) {
+                    Text("Clientes confirmados", fontWeight = FontWeight.Bold, color = Navy)
+                    Text(confirmedCount.toString(), fontSize = 32.sp, fontWeight = FontWeight.ExtraBold, color = Blue)
+                    Text("Já confirmaram disponibilidade • pedidos ativos", color = Muted, fontSize = 12.sp)
+                }
+                ActionButton(if (busy) "SINCRONIZANDO..." else "SINCRONIZAR ROTA", Blue, onSync, !busy)
+                ActionButton(if (runState == RouteRunState.IN_PROGRESS) "CONTINUAR ROTA" else "INICIAR ROTA", Orange, {
+                    if (runState == RouteRunState.IDLE) RomaneioSession.startDeliveries()
+                    onContinue()
+                }, hasRoute && !busy)
+                if (busy) Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(20.dp), color = Blue)
+                    Text(statusText, Modifier.padding(start = 10.dp), color = Muted)
+                }
+                if (error != null) Text(error, color = Danger)
+                SpxStatusCard(spxStatus, accessibilityEnabled, onSpx)
+                if (lastSync > 0L) Text("Última importação: " + formatTime(lastSync), color = Muted, fontSize = 11.sp)
+            }
+        }
+    }
+}
 
-        Spacer(Modifier.height(42.dp))
+@Composable
+private fun RcGlyph(kind: String, tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        fun line(a: Float, b: Float, c: Float, d: Float) =
+            drawLine(tint, Offset(a*w,b*h), Offset(c*w,d*h), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+        fun ring(x: Float,y: Float,r: Float) =
+            drawCircle(tint, r*w, Offset(x*w,y*h), style = Stroke(2.dp.toPx()))
+        when (kind) {
+            "home" -> {
+                line(.14f,.46f,.5f,.13f); line(.5f,.13f,.86f,.46f)
+                line(.24f,.40f,.24f,.85f); line(.24f,.85f,.76f,.85f)
+                line(.76f,.85f,.76f,.40f); line(.43f,.85f,.43f,.60f)
+                line(.43f,.60f,.58f,.60f); line(.58f,.60f,.58f,.85f)
+            }
+            "clients" -> {
+                ring(.43f,.31f,.14f); ring(.74f,.39f,.09f)
+                line(.16f,.82f,.22f,.62f); line(.22f,.62f,.64f,.62f)
+                line(.64f,.62f,.7f,.82f); line(.77f,.65f,.86f,.8f)
+            }
+            "performance" -> {
+                line(.19f,.84f,.86f,.84f); line(.22f,.70f,.22f,.43f)
+                line(.48f,.70f,.48f,.29f); line(.74f,.70f,.74f,.13f)
+            }
+            else -> {
+                ring(.28f,.75f,.13f); ring(.72f,.24f,.13f)
+                line(.40f,.75f,.68f,.75f); line(.68f,.75f,.68f,.38f)
+            }
+        }
+    }
+}
 
-        SpxStatusCard(
-            status = spxStatus,
-            accessibilityEnabled = accessibilityEnabled,
-            onClick = onSpx
-        )
+@Composable
+private fun DashboardTabs(screen: AppScreen, onSelect: (AppScreen) -> Unit) {
+    val tabs = listOf(Triple(AppScreen.HOME,"Início","home"), Triple(AppScreen.ROUTE,"Rota","route"),
+        Triple(AppScreen.CLIENTS,"Clientes","clients"), Triple(AppScreen.PERFORMANCE,"Desempenho","performance"))
+    Row(Modifier.fillMaxWidth().background(Surface).padding(horizontal = 4.dp, vertical = 9.dp)) {
+        tabs.forEach { (tab, label, glyph) ->
+            val selected = screen == tab
+            val tint = if (selected) Orange else Muted
+            Column(Modifier.weight(1f).clickable { onSelect(tab) }.padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                RcGlyph(glyph,tint,Modifier.size(23.dp))
+                Text(label,color = tint,fontSize = 10.sp,fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal)
+            }
+        }
+    }
+}
 
-        if (hasRoute && route != null) {
-            Spacer(Modifier.height(20.dp))
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Surface, RoundedCornerShape(20.dp))
-                    .padding(18.dp)
-            ) {
-                Text("ÚLTIMA ROTA", color = Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                Text(route.atId, color = White, fontWeight = FontWeight.Bold, fontSize = 17.sp)
-                Text(
-                    "$pending pendentes • $occurrences ocorrências",
-                    color = Muted,
-                    fontSize = 13.sp
-                )
-                if (runState == RouteRunState.PAUSED) {
-                    Spacer(Modifier.height(6.dp))
-                    Text("⏸ Pausada", color = Warning, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                } else if (runState == RouteRunState.IN_PROGRESS) {
-                    Spacer(Modifier.height(6.dp))
-                    Text("● Em andamento", color = Success, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+private fun clientStatus(pref: ClientPreference?): Pair<String, Color> =
+    when {
+        pref?.confirmedAt == null || pref.type == DeliveryPreferenceType.NONE -> "Sem resposta" to Muted
+        pref.type == DeliveryPreferenceType.NOBODY_AVAILABLE -> "Indisponível" to Danger
+        pref.type == DeliveryPreferenceType.HANDS -> "Em casa" to Success
+        else -> "Recebimento confirmado" to Blue
+    }
+
+@Composable
+private fun ClientsScreen(route: RomaneioRoute?, statuses: Map<String, PackageStatus>,
+    preferences: Map<String, ClientPreference>, contactState: SpxContactSync.Progress,
+    onRoute: () -> Unit, onImport: () -> Unit) {
+    var search by rememberSaveable { mutableStateOf("") }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val portal by ConfirmationPilot.state.collectAsState()
+    var configure by remember { mutableStateOf(false) }
+    var baseInput by remember { mutableStateOf("") }
+    var keyInput by remember { mutableStateOf("") }
+    var allowedMessaging by remember(route?.routeKey) { mutableStateOf(false) }
+    val packages = route?.packages.orEmpty()
+    val contacts = emptyMap<String, String>() // authorized import only
+    val pending = packages.filter { statuses[it.spxTn] != PackageStatus.DELIVERED }
+    val linked = pending.count { it.phone.isNotBlank() || contacts.containsKey(it.spxTn.uppercase()) }
+    val confirmed = pending.count { clientStatus(preferences[it.spxTn]).second in listOf(Success,Blue) }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        item {
+            Text("Confirmação do cliente", color = Navy, fontSize = 23.sp, fontWeight = FontWeight.ExtraBold)
+            Text("Acompanhe a disponibilidade antes de navegar.", color = Muted, fontSize = 13.sp)
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetricBox(Modifier.weight(1f), linked.toString() + "/" + pending.size, "Contatos identificados", Blue)
+                MetricBox(Modifier.weight(1f), confirmed.toString(), "Confirmados", Success)
+            }
+        }
+        item {
+            Column(Modifier.fillMaxWidth().background(Surface,RoundedCornerShape(16.dp)).padding(14.dp)) {
+                Text("Mensagem preparada", color = Navy,fontWeight = FontWeight.Bold)
+                Text("Olá! Sua encomenda está em rota de entrega. Confirme se haverá alguém para receber.", color = Muted,fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Text(portal.message, color = Muted,fontSize = 12.sp)
+                TextButton(onClick = { baseInput = portal.base; keyInput = ""; configure = true }) { Text("Configurar servidor piloto") }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.Checkbox(checked = allowedMessaging, onCheckedChange = { allowedMessaging = it })
+                    Text("Tenho autorização para utilizar os contatos e enviar avisos desta rota.", color = Muted,fontSize = 12.sp)
+                }
+                if (route != null) ActionButton("PREPARAR LINKS", Orange, {
+                    scope.launch { ConfirmationPilot.prepare(route.routeKey, pending.map { it.spxTn }) }
+                }, portal.base.isNotBlank() && allowedMessaging && !portal.busy && pending.isNotEmpty())
+                Spacer(Modifier.height(8.dp))
+                ActionButton("SINCRONIZAR ROTA", Blue, onImport)
+                Text("Importa os dados disponíveis nas fontes autorizadas. O romaneio SPX comum não contém os telefones.", color = Muted,fontSize = 12.sp)
+            }
+        }
+        item {
+            Text("Pedidos e respostas", color = Navy, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            OutlinedTextField(search,{search=it},label={Text("Buscar nome, BR ou bairro")},singleLine=true,modifier=Modifier.fillMaxWidth())
+        }
+        items(packages.filter { search.isBlank() || listOf(it.recipientName,it.spxTn,it.bairro).any { v -> v.contains(search,true) } },key={it.spxTn}) { pkg ->
+            val state = if (statuses[pkg.spxTn] == PackageStatus.DELIVERED) "Entregue" to Success else clientStatus(preferences[pkg.spxTn])
+            Row(Modifier.fillMaxWidth().background(Surface,RoundedCornerShape(12.dp)).padding(14.dp),verticalAlignment=Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(pkg.recipientName.ifBlank { "Destinatário não informado" },color=Navy,fontWeight=FontWeight.Bold,fontSize=14.sp)
+                    Text(pkg.spxTn+" • "+pkg.bairro,color=Muted,fontSize=11.sp)
+                    Text(if(pkg.phone.isNotBlank() || contacts.containsKey(pkg.spxTn.uppercase())) "Contato identificado" else "Contato não disponível",color=Muted,fontSize=11.sp)
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(state.first,color=state.second,fontWeight=FontWeight.Bold,fontSize=11.sp)
+                    val link = if (portal.routeKey == route?.routeKey) ConfirmationPilot.link(pkg.spxTn) else null
+                    if (link != null && statuses[pkg.spxTn] != PackageStatus.DELIVERED && allowedMessaging) {
+                        TextButton(onClick = {
+                            val message = "Olá! Sua encomenda está em rota de entrega. Confirme se haverá alguém para receber: " + link
+                            val digits = pkg.phone.filter(Char::isDigit)
+                            val phone = if (digits.length in 10..11) "55" + digits else digits
+                            val intent = if (phone.startsWith("55") && phone.length in 12..13)
+                                Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + phone + "?text=" + Uri.encode(message)))
+                            else Intent.createChooser(Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT,message) }, "Compartilhar link")
+                            runCatching { context.startActivity(intent) }.onFailure { Toast.makeText(context,"Não foi possível abrir o compartilhamento.",Toast.LENGTH_SHORT).show() }
+                        }) { Text("Enviar aviso") }
+                    }
                 }
             }
-
-            Spacer(Modifier.height(14.dp))
-            ActionButton("CONTINUAR ROTA", Blue, onContinue)
         }
+    }
+    if (configure) AlertDialog(onDismissRequest = { configure = false; keyInput = "" },
+        title = { Text("Servidor piloto") },
+        text = { Column {
+            Text("Use o servidor HTTPS implantado e a chave privada do piloto. Não compartilhe a chave.")
+            OutlinedTextField(baseInput,{baseInput=it},label={Text("URL HTTPS")},singleLine=true)
+            OutlinedTextField(keyInput,{keyInput=it},label={Text("Chave privada")},singleLine=true,
+                visualTransformation=androidx.compose.ui.text.input.PasswordVisualTransformation())
+        } },
+        confirmButton = { TextButton(onClick = {
+            if (ConfirmationPilot.configure(baseInput,keyInput)) { configure=false; keyInput="" }
+            else Toast.makeText(context,"Informe URL HTTPS e chave de 32 caracteres ou mais.",Toast.LENGTH_LONG).show()
+        }) { Text("Salvar nesta sessão") } },
+        dismissButton = { TextButton(onClick = { configure=false; keyInput="" }) { Text("Cancelar") } })
+}
 
-        Spacer(Modifier.height(if (hasRoute) 12.dp else 28.dp))
-        ActionButton(
-            text = if (busy) "SINCRONIZANDO..." else "SINCRONIZAR",
-            color = Orange,
-            enabled = !busy,
-            onClick = onSync
-        )
-
-        if (busy) {
-            Spacer(Modifier.height(12.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(modifier = Modifier.size(20.dp), color = Cyan, strokeWidth = 2.dp)
-                Spacer(Modifier.size(10.dp))
-                Text(statusText, color = Muted, fontSize = 12.sp)
+@Composable
+private fun PerformanceScreen(route: RomaneioRoute?, statuses: Map<String, PackageStatus>, preferences: Map<String, ClientPreference>) {
+    val packages = route?.packages.orEmpty()
+    val total = packages.size
+    val delivered = packages.count { statuses[it.spxTn] == PackageStatus.DELIVERED }
+    val confirmed = packages.count { clientStatus(preferences[it.spxTn]).second in listOf(Success,Blue) }
+    val completion = if(total > 0) delivered.toFloat()/total else 0f
+    LazyColumn(Modifier.fillMaxSize(),contentPadding=androidx.compose.foundation.layout.PaddingValues(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+        item { Text("Desempenho",color=Navy,fontSize=24.sp,fontWeight=FontWeight.ExtraBold) }
+        item { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            MetricBox(Modifier.weight(1f), "—", "Tentativas evitadas", Success)
+            MetricBox(Modifier.weight(1f), "—", "Tempo economizado", Blue)
+        } }
+        item { Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+            MetricBox(Modifier.weight(1f),confirmed.toString(),"Confirmações",Orange)
+            MetricBox(Modifier.weight(1f),"—","Entregas por hora",Blue)
+        } }
+        item {
+            Column(Modifier.fillMaxWidth().background(Surface,RoundedCornerShape(16.dp)).padding(16.dp)) {
+                Text("Progresso da rota",color=Navy,fontWeight=FontWeight.Bold)
+                Text(delivered.toString()+" de "+total+" pedidos entregues",color=Muted)
+                Spacer(Modifier.height(10.dp))
+                Box(Modifier.fillMaxWidth().height(10.dp).background(Surface2,RoundedCornerShape(8.dp))) {
+                    Box(Modifier.fillMaxWidth(completion).height(10.dp).background(Success,RoundedCornerShape(8.dp)))
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Os indicadores de economia e ritmo exigem histórico de entregas e medições reais.",color=Muted,fontSize=12.sp)
             }
         }
-
-        if (error != null) {
-            Spacer(Modifier.height(10.dp))
-            Text(error, color = Danger, fontSize = 12.sp)
+        item {
+            Text("Mais confirmações = entregas mais rápidas",color=Orange,fontWeight=FontWeight.Bold,
+                modifier=Modifier.fillMaxWidth().background(Color(0xFFFFEDD9),RoundedCornerShape(14.dp)).padding(16.dp))
         }
-
-        if (lastSync > 0L) {
-            Spacer(Modifier.height(12.dp))
-            Text(
-                "Última sincronização: ${formatTime(lastSync)}",
-                color = Muted,
-                fontSize = 11.sp
-            )
-        }
-
-        Spacer(Modifier.weight(1f))
-        Text("⚙ Configurações", color = Muted, fontSize = 12.sp)
-        Spacer(Modifier.height(8.dp))
     }
 }
 
@@ -505,6 +728,7 @@ private fun RouteScreen(
     spxStatus: SpxStatus,
     onHome: () -> Unit,
     onExpandMap: () -> Unit,
+    onClients: () -> Unit,
     onStart: () -> Unit,
     onPause: (String) -> Unit,
     onResume: () -> Unit,
@@ -521,6 +745,7 @@ private fun RouteScreen(
     }
 
     val context = LocalContext.current
+    val contactCount = route.packages.count { statuses[it.spxTn] != PackageStatus.DELIVERED && it.phone.isNotBlank() }
 
     val pending = route.packages.count {
         (statuses[it.spxTn] ?: PackageStatus.PENDING) == PackageStatus.PENDING
@@ -532,10 +757,14 @@ private fun RouteScreen(
     val activePackages = route.packages.count {
         statuses[it.spxTn] != PackageStatus.DELIVERED
     }
-    val nextStop = RouteLogic.nextStop(route, statuses, coordinates)
+    val nextStop = stops.firstOrNull { stop -> stop.activePackages.any { pkg ->
+        statuses[pkg.spxTn] == PackageStatus.PENDING && preferences[pkg.spxTn]?.let { it.confirmedAt != null && it.type != DeliveryPreferenceType.NONE && it.type != DeliveryPreferenceType.NOBODY_AVAILABLE } == true
+    } } ?: RouteLogic.nextStop(route, statuses, coordinates)
 
     var showPauseDialog by remember { mutableStateOf(false) }
     var showActivity by remember { mutableStateOf(false) }
+    var selectedStatusPackage by remember { mutableStateOf<RomaneioPackage?>(null) }
+    var showDelivered by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -555,7 +784,7 @@ private fun RouteScreen(
             }
             if (runState != RouteRunState.IDLE) {
                 Text(
-                    "📷",
+                    "Bipar",
                     fontSize = 28.sp,
                     modifier = Modifier.clickable(onClick = onScan).padding(6.dp)
                 )
@@ -578,6 +807,7 @@ private fun RouteScreen(
                 )
             }
 
+
             item {
                 Column(
                     modifier = Modifier
@@ -590,13 +820,14 @@ private fun RouteScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("MAPA DA ROTA", color = White, fontSize = 12.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                        Text("⛶ Expandir", color = Cyan, fontSize = 11.sp, modifier = Modifier.clickable(onClick = onExpandMap))
+                        Text("Expandir", color = Cyan, fontSize = 11.sp, modifier = Modifier.clickable(onClick = onExpandMap))
                     }
                     RouteMapView(
                         stops = stops,
                         coordinates = coordinates,
                         modifier = Modifier.fillMaxWidth().height(210.dp).background(Surface2, RoundedCornerShape(14.dp))
                     )
+                    Text("Mapa: " + stops.count { it.coordinate != null } + "/" + stops.size + " paradas • " + stops.filter { it.coordinate != null }.sumOf { it.activePackages.size } + "/" + activePackages + " pedidos ativos", color = Muted, fontSize = 11.sp, modifier = Modifier.padding(8.dp))
                     geocodeProgress?.let { (done, total) ->
                         Text("Preparando endereços: $done/$total", color = Muted, fontSize = 10.sp, modifier = Modifier.padding(8.dp))
                     }
@@ -646,10 +877,13 @@ private fun RouteScreen(
 
             item {
                 Text("PEDIDOS", color = White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                Text("Situação local • confira no SPX as entregas já baixadas.", color = Muted, fontSize = 11.sp)
+                TextButton(onClick = onClients) { Text("Confirmações e contatos (" + contactCount + ")") }
+                TextButton(onClick = { showDelivered = !showDelivered }) { Text(if(showDelivered) "Ocultar entregues" else "Ver também entregues") }
             }
 
             items(
-                items = route.packages.filter { statuses[it.spxTn] != PackageStatus.DELIVERED },
+                items = route.packages.filter { showDelivered || statuses[it.spxTn] != PackageStatus.DELIVERED },
                 key = { it.spxTn }
             ) { pkg ->
                 PackageCard(
@@ -657,7 +891,8 @@ private fun RouteScreen(
                     status = statuses[pkg.spxTn] ?: PackageStatus.PENDING,
                     preference = preferences[pkg.spxTn],
                     onNavigate = { WazeLauncher.navigate(context, pkg.navigationAddress) },
-                    onRetry = { onRetry(pkg.spxTn) }
+                    onRetry = { onRetry(pkg.spxTn) },
+                    onStatus = { selectedStatusPackage = pkg }
                 )
             }
 
@@ -672,6 +907,16 @@ private fun RouteScreen(
                 Spacer(Modifier.height(16.dp))
             }
         }
+    }
+
+    selectedStatusPackage?.let { pkg ->
+        AlertDialog(onDismissRequest = { selectedStatusPackage = null }, title = { Text("Atualizar controle local") },
+            text = { Column { Text(pkg.spxTn); Text("Registre somente a situação já conferida no SPX. Não altera a baixa oficial.") } },
+            confirmButton = { Column {
+                TextButton(onClick = { RomaneioSession.markDelivered(pkg.spxTn); selectedStatusPackage = null }) { Text("Já entregue") }
+                TextButton(onClick = { RomaneioSession.markOccurrence(pkg.spxTn); selectedStatusPackage = null }) { Text("Ocorrência") }
+                TextButton(onClick = { RomaneioSession.retryDelivery(pkg.spxTn); selectedStatusPackage = null }) { Text("Pendente") }
+            } }, dismissButton = { TextButton(onClick = { selectedStatusPackage = null }) { Text("Cancelar") } })
     }
 
     if (showPauseDialog) {
@@ -704,8 +949,8 @@ private fun RouteSummary(
         Spacer(Modifier.height(10.dp))
         Text("$activePackages pedidos ativos • $stops paradas físicas", color = Muted, fontSize = 12.sp)
         when (runState) {
-            RouteRunState.IN_PROGRESS -> Text("● EM ROTA", color = Success, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-            RouteRunState.PAUSED -> Text("⏸ PAUSADA${if (pauseReason.isNotBlank()) " • $pauseReason" else ""}", color = Warning, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            RouteRunState.IN_PROGRESS -> Text("EM ROTA", color = Success, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+            RouteRunState.PAUSED -> Text("PAUSADA${if (pauseReason.isNotBlank()) " • $pauseReason" else ""}", color = Warning, fontWeight = FontWeight.Bold, fontSize = 12.sp)
             RouteRunState.IDLE -> Unit
         }
     }
@@ -748,7 +993,7 @@ private fun OperationCard(
             ActionButton("RETOMAR", Success, onResume)
         } else {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SmallButton(Modifier.weight(1f), "📷 BIPAR", Orange, onScan)
+                SmallButton(Modifier.weight(1f), "BIPAR", Orange, onScan)
                 SmallButton(Modifier.weight(1f), "NAVEGAR", Blue, onNavigate)
                 SmallButton(Modifier.weight(1f), "PAUSAR", Surface2, onPause)
             }
@@ -762,7 +1007,8 @@ private fun PackageCard(
     status: PackageStatus,
     preference: ClientPreference?,
     onNavigate: () -> Unit,
-    onRetry: () -> Unit
+    onRetry: () -> Unit,
+    onStatus: () -> Unit
 ) {
     val accent = when (status) {
         PackageStatus.PENDING -> Cyan
@@ -784,13 +1030,14 @@ private fun PackageCard(
             Spacer(Modifier.height(7.dp))
             Text(preferenceLabel(pref), color = Warning, fontSize = 12.sp, fontWeight = FontWeight.Bold)
             if (pref.hasKeyword && pref.keyword.isNotBlank()) {
-                Text("🔑 Palavra-chave: ${pref.keyword}", color = White, fontSize = 12.sp)
+                Text("Palavra-chave: ${pref.keyword}", color = White, fontSize = 12.sp)
             }
         }
 
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            SmallButton(Modifier.weight(1f), "NAVEGAR", Blue, onNavigate)
+            if (status != PackageStatus.DELIVERED) SmallButton(Modifier.weight(1f), "NAVEGAR", Blue, onNavigate)
+            SmallButton(Modifier.weight(1f), "SITUAÇÃO", Surface2, onStatus)
             if (status == PackageStatus.OCCURRENCE || status == PackageStatus.POSSIBLE_OCCURRENCE) {
                 SmallButton(Modifier.weight(1f), "TENTAR ENTREGA", Surface2, onRetry)
             }
@@ -824,7 +1071,8 @@ private fun FullMapScreen(
         RouteMapView(
             stops = stops,
             coordinates = coordinates,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            interactive = true
         )
 
         geocodeProgress?.let { (done, total) ->
@@ -866,9 +1114,10 @@ private fun PauseDialog(
 private fun startRouteScanner(
     context: Context,
     route: RomaneioRoute?,
-    onFound: (RomaneioPackage) -> Unit
+    onFound: (RomaneioPackage) -> Unit,
+    onFallback: () -> Unit = {}
 ) {
-    val activity = context as? Activity ?: return
+    val activity = context as? Activity ?: run { onFallback(); return }
     if (route == null) return
 
     PackageScanner.start(
@@ -881,12 +1130,14 @@ private fun startRouteScanner(
 
             if (br == null) {
                 Toast.makeText(context, "O código lido não contém um BR válido.", Toast.LENGTH_LONG).show()
+                onFallback()
                 return@start
             }
 
             val pkg = route.packages.firstOrNull { it.spxTn.equals(br, ignoreCase = true) }
             if (pkg == null) {
-                Toast.makeText(context, "Pedido $br não pertence a esta rota.", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Pedido não localizado nesta rota.", Toast.LENGTH_LONG).show()
+                onFallback()
                 return@start
             }
 
@@ -895,6 +1146,7 @@ private fun startRouteScanner(
         onError = { message ->
             if (message != "Leitura cancelada.") {
                 Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                onFallback()
             }
         }
     )
@@ -910,7 +1162,7 @@ private fun ScanResultDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("✓ Pedido bipado") },
+        title = { Text("Pedido bipado") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text(pkg.spxTn, fontWeight = FontWeight.Bold)
@@ -958,7 +1210,7 @@ private fun ActionButton(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(16.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = color, contentColor = White)
+        colors = ButtonDefaults.buttonColors(containerColor = color, contentColor = if (color == Surface2 || color == Surface) Navy else OnAccent)
     ) {
         Text(text, fontWeight = FontWeight.Bold, fontSize = 14.sp)
     }
@@ -975,7 +1227,7 @@ private fun SmallButton(
         modifier = modifier.height(46.dp),
         onClick = onClick,
         shape = RoundedCornerShape(13.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = color, contentColor = White),
+        colors = ButtonDefaults.buttonColors(containerColor = color, contentColor = if (color == Surface2 || color == Surface) Navy else OnAccent),
         contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 7.dp)
     ) {
         Text(text, fontSize = 10.sp, fontWeight = FontWeight.Bold, maxLines = 1)
@@ -991,10 +1243,10 @@ private fun statusLabel(status: PackageStatus): String = when (status) {
 
 private fun preferenceLabel(pref: ClientPreference): String = when (pref.type) {
     DeliveryPreferenceType.NONE -> ""
-    DeliveryPreferenceType.HANDS -> "📝 EM MÃOS"
-    DeliveryPreferenceType.NEIGHBOR -> "📝 VIZINHO${pref.neighborName.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""}"
-    DeliveryPreferenceType.PORTER -> "📝 PORTARIA"
-    DeliveryPreferenceType.PORCH_MAILBOX -> "📝 VARANDA/CAIXA DE CORREIO"
+    DeliveryPreferenceType.HANDS -> "EM MÃOS"
+    DeliveryPreferenceType.NEIGHBOR -> "VIZINHO${pref.neighborName.takeIf { it.isNotBlank() }?.let { " — $it" } ?: ""}"
+    DeliveryPreferenceType.PORTER -> "PORTARIA"
+    DeliveryPreferenceType.PORCH_MAILBOX -> "VARANDA/CAIXA DE CORREIO"
     DeliveryPreferenceType.NOBODY_AVAILABLE -> "⚠ NINGUÉM PARA RECEBER"
 }
 

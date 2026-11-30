@@ -47,8 +47,14 @@ data class RomaneioPackage(
     val bairro: String,
     val city: String,
     val zipcode: String,
-    val sourceRow: Int
+    val sourceRow: Int,
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val importedStatus: PackageStatus? = null
 ) {
+    val importedCoordinate: GeoPoint?
+        get() = if (latitude != null && longitude != null && latitude.isFinite() && longitude.isFinite() && latitude in -90.0..90.0 && longitude in -180.0..180.0 && !(latitude == 0.0 && longitude == 0.0)) GeoPoint(latitude, longitude) else null
+
     val navigationAddress: String
         get() = listOf(
             destinationAddress.trim(),
